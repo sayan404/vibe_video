@@ -1,0 +1,731 @@
+# Vibe Video: High-Level Design (fault-tolerant, credit-based, async, AI-routed)
+
+Status: **design only**. Nothing here is implemented yet.
+This document supersedes the hosting, model and architecture sections of `DEPLOYMENT_PLAN.md`. That file's code-change checklist and security checklist still apply.
+
+Goals:
+
+1. **Fault tolerant.** No single crash, restart, API outage or bad render loses a paid job or a user's credits.
+2. **Credits.**
+   - Every user gets **one free video**. After that, videos are paid with credits bought through Razorpay.
+   - Every generation is charged at **3x the actual AI cost**.
+3. **Fire and forget.** The user clicks *Generate* and can close the tab. The finished video arrives by email. If they keep the tab open, they watch it being built and get it there.
+4. **AI-routed orchestration, not a rigid pipeline.**
+   - An AI planner builds an *execution graph* for each prompt from a registry of capabilities (routes).
+   - Code executes the graph durably.
+   - An AI supervisor re-plans parts of the graph when something unexpected happens.
+   - Code enforces the guardrails: budget, allowed actions and limits.
+5. **Runs on free infrastructure.** One Oracle Always Free ARM server plus free tiers. The only real cost is AI usage, and credits pay for it with margin.
+
+### Decisions recorded
+
+| Topic | Decision |
+|---|---|
+| Payments | **Razorpay** (UPI, cards, netbanking) |
+| Pricing | Credits charged = **3 × actual AI cost** (Claude tokens + TTS), metered per call. **Prices exclude 18% GST**, which is added at checkout |
+| Free tier | **1 free video** (60 s, 720p, watermark). **Watch in the app only: no download, no share link.** After that the user must buy credits |
+| Paid limits | 5 min, 1080p, no watermark, 3 runs at once, download + share link |
+| Retention | **Unlimited** for final videos (free and paid) |
+| Plan review | **Yes.** Users see, edit and approve the scene plan before the build is charged |
+| Email | **Gmail SMTP** from the owner's Gmail account (app password, about 500 emails/day, no branding). Swappable for Resend or SES on a custom domain later |
+| Gemini sketches | **Dropped** (section 3.7) |
+| Evaluation set | **4-5 prompts** (section 3.5) |
+| Orchestration | **AI-planned, route-based execution graph** with an event-driven supervisor (section 3) |
+| Planning charge | **Charged even if the plan is discarded** (3x the planning AI cost, about ₹2-10). The free video includes planning + up to 3 regenerations |
+
+---
+
+## 1. System context
+
+```mermaid
+flowchart LR
+    U["User (browser)"] -->|HTTPS| CF["Cloudflare<br/>DNS + Tunnel + WAF + Turnstile"]
+    CF --> APP["Vibe Video platform<br/>(one Oracle ARM VM)"]
+    APP -->|LLM calls| ANT["Anthropic API<br/>(Claude Haiku / Sonnet / Opus)"]
+    APP -->|TTS with word timings| DG["Deepgram"]
+    APP -->|store videos| R2["Cloudflare R2<br/>(object storage)"]
+    APP -->|SMTP| MAIL["Gmail SMTP"]
+    RZP["Razorpay"] -->|signed webhooks| CF
+    U -->|Razorpay Checkout| RZP
+    U -->|short-lived signed stream / download| R2
+    APP -->|errors| SEN["Sentry (free tier)"]
+```
+
+---
+
+## 2. Container / deployment view
+
+All services run under docker compose on one server: Oracle Always Free Ampere A1 with 4 OCPU and 24 GB RAM. Every service has CPU and memory limits and `restart: unless-stopped`.
+
+```mermaid
+flowchart TB
+    subgraph VM["Oracle A1 VM (4 OCPU / 24 GB) - docker compose"]
+        direction TB
+        TUN["cloudflared<br/>(tunnel, no open ports)"]
+        WEB["web<br/>Next.js: UI + API + SSE + Razorpay webhooks<br/>1 CPU / 1.5 GB, stateless"]
+        ORCH["orchestrator-worker<br/>Node: graph executor, planner + supervisor calls,<br/>route handlers, credit metering<br/>1 CPU / 2 GB"]
+        MAILW["notifier<br/>(outbox -> Gmail SMTP)<br/>0.25 CPU / 256 MB"]
+        PG[("Postgres 16<br/>app data + pg-boss queue + graphs<br/>+ credit ledger + fix memory<br/>0.75 CPU / 3 GB")]
+        PROXY["docker-socket-proxy<br/>(create / start / wait / rm only)"]
+        subgraph SANDBOX["Per-step render containers (ephemeral)"]
+            R1["render 1<br/>python + manim + ffmpeg + TeX<br/>+ component library<br/>--network none, 1.5 CPU / 6 GB,<br/>pids 256, read-only, non-root, timeout"]
+            R2b["render 2 (same limits)"]
+        end
+        DISK[("Local disk<br/>job scratch + render cache")]
+        BK["backup cron<br/>pg_dump + WAL -> R2"]
+    end
+
+    TUN --> WEB
+    WEB <--> PG
+    ORCH <--> PG
+    MAILW <--> PG
+    ORCH -->|fixed-template docker run| PROXY --> SANDBOX
+    SANDBOX <-->|job dir mount only| DISK
+    ORCH <--> DISK
+    ORCH -->|upload final| R2X["R2"]
+    BK --> R2X
+```
+
+**Placement rules**
+
+| Runs where | What |
+|---|---|
+| `web` | Login, credit balance, Razorpay order creation and webhooks, plan review/edit, create run, SSE progress, signed links. **Never** runs AI calls or renders. |
+| `orchestrator-worker` | Graph executor, all Claude and Deepgram calls, credit metering. Holds the API keys. **Never** executes generated code. |
+| Render container | Everything that executes or processes AI-made code or media: lint and import check, layout probe, Manim preview and final render, FFmpeg concat, watermark and audio merge, frame extraction. No network, no secrets, hard limits, deleted after each step. |
+| `notifier` | Reads the notification outbox and sends emails through Gmail SMTP, with retries and the daily quota respected. |
+
+**Capacity on the free server:** 2 render slots at 1.5 CPU / 6 GB each, plus about 1 CPU for everything else. More jobs wait in the queue; they are never dropped. Paid users go into a higher-priority queue than free users.
+
+---
+
+## 3. AI orchestration: AI-planned, route-based, event-driven
+
+### 3.1 Problems with today's pipeline
+
+- **Rigid.** Every prompt goes through the same fixed phases, whether the topic is a proof, a chart, a code walkthrough or a story.
+- **All or nothing.** One script and one render. One broken scene fails everything.
+- **Everything written from scratch.** Most output tokens, and the most API mistakes.
+- **Blind.** The code writer never sees its own output.
+- **No user checkpoint.** A misunderstood prompt is only discovered after paying for the full render.
+- **Audio drifts.** Narration is bolted on at the end, so timing drifts.
+- **No learning, no budget, no crash recovery.**
+
+### 3.2 The model: planner, execution graph, executor, supervisor, guardrails
+
+> Full technical detail: [`ORCHESTRATION.md`](ORCHESTRATION.md).
+
+Neither a fixed step list nor an open-ended agent loop. **The AI decides the path; code makes that path durable, bounded and safe.**
+
+```mermaid
+flowchart LR
+    REG[("Capability registry<br/>routes: schemas, model, cost,<br/>timeout, sandbox needs")]
+    PL["Planner - Opus 5.5<br/>reads the brief, picks routes,<br/>emits an execution graph"]
+    GR["Guardrails (code)<br/>validate every graph and patch:<br/>allowed routes, budget, size, limits"]
+    G[("Execution graph<br/>versioned in Postgres")]
+    EX["Executor (code)<br/>runs ready nodes as durable jobs,<br/>parallel by resource class"]
+    W["Route handlers<br/>+ render sandbox"]
+    EV["Events<br/>node done / failed / QA issues /<br/>budget low / user edit"]
+    DH["Default handlers (code)<br/>retry, schedule next, first fix"]
+    SUP["Supervisor - Sonnet 5.5<br/>called only on exceptions,<br/>returns a graph patch"]
+
+    REG --> PL
+    PL -->|"proposed graph"| GR
+    GR -->|"accepted"| G
+    G --> EX --> W --> EV
+    EV --> DH --> G
+    EV -->|"exceptions only"| SUP
+    REG --> SUP
+    SUP -->|"graph patch"| GR
+```
+
+- **Capability registry.** Every route is a registered capability, with:
+  - Input and output schemas (zod).
+  - Model and effort.
+  - Cost estimate, timeout and retry policy.
+  - Whether it needs the sandbox, and which checks it must pass.
+
+  The AI can only compose routes that exist in the registry. It can't invent steps or run arbitrary actions.
+- **Planner (Opus, once per run).**
+  - Turns the brief into scene specs, plus a **graph** of which routes build each scene and in what order.
+  - Different topics get different graphs: a proof might use `scene.math` and `scene.diagram`, an algorithm `scene.code`, a short 30-second explainer only `scene.template`.
+  - It can also skip what isn't needed. For example, a factual topic gets a `research` node, and a simple one doesn't.
+- **Executor (code).** Runs every node whose inputs are ready, as a pg-boss job, in parallel, limited by resource class (LLM slots versus render slots).
+- **Default handlers (code, no AI).** Handle the normal cases cheaply:
+  - Success: schedule the dependent nodes.
+  - Network error: retry.
+  - First lint failure: run `fix`.
+- **Supervisor (Sonnet, event-driven).**
+  - Called **only** on exceptions:
+    - A second failure on the same scene.
+    - QA finds a meaning problem.
+    - The budget is running low.
+    - Narration is longer than the time limit.
+    - The user asks for a refinement.
+  - It returns a **graph patch** (structured output) from a fixed set of actions:
+
+    | Action | Example |
+    |---|---|
+    | `reroute_scene` | Scene 3 keeps failing in `scene.custom`: rebuild it with `scene.template` (`EquationSteps`) |
+    | `split_scene` | One overloaded scene becomes two simpler ones |
+    | `simplify_scene` | Fewer elements or a slower pace |
+    | `escalate_fix` | One Opus `fix.expert` attempt |
+    | `renarrate_scene` | Narration and visuals disagree: rewrite this scene's narration and its TTS |
+    | `accept_degraded` | Ship the last rendered version and record a partial refund |
+    | `ask_user` | Pause and ask a question (in the app or by email) |
+    | `skip_node` | Drop an optional node, such as final QA, when the budget is tight |
+
+  - It is **not** a long-running loop. It is a short call that returns a decision. The graph state lives in Postgres, so crashes don't lose its reasoning.
+- **Guardrails (code)** validate every graph and patch before it is applied:
+  - Only registered routes and allowed actions.
+  - At most about 60 nodes per run, 3 patches per scene and 10 supervisor calls per run.
+  - Every node must fit the remaining budget.
+  - Scenes the user approved can't be dropped or materially changed without `ask_user`.
+  - Every patch is logged, and the full decision trace is visible on the admin page.
+
+### 3.3 Capability registry (initial routes)
+
+| Route | What it does | Model | Sandbox |
+|---|---|---|---|
+| `intake` | Messy prompt → structured brief (topic, audience, level, language, length, must-cover points). Asks up to 2 questions if vague | Haiku 5.5 | - |
+| `research` (optional) | Fact notes for technical or factual topics | Sonnet 5.5 | - |
+| `plan` | Scene specs + execution graph + style module + credit estimate | **Opus 5.5** | - |
+| `user_review` | Pauses the graph until the user edits and approves the scene cards | human | - |
+| `narrate` | TTS per scene; returns real duration + word timings | Deepgram | - |
+| `scene.template` | Builds a scene from library components with **no LLM** | - | yes |
+| `scene.custom` | General Manim scene: components + custom code | Sonnet 5.5 | yes |
+| `scene.math` | Equation-heavy (LaTeX, step-by-step transforms) | Sonnet 5.5 + math pack | yes |
+| `scene.graph` | Function plots, charts, data | Sonnet 5.5 + plotting pack | yes |
+| `scene.diagram` | Flowcharts, processes, architecture | Sonnet 5.5 | yes |
+| `scene.code` | Code walkthrough with highlighted steps | Sonnet 5.5 | yes |
+| `scene.3d` | 3D scenes (paid tier only, heavier render) | Sonnet 5.5 | yes |
+| `check` | Lint, import allowlist, layout probe (overlap, off-frame, tiny text, timing vs audio) | - | yes |
+| `preview` | 480p render + key frames | - | yes |
+| `qa.visual` | Judges meaning and readability from 2 frames | Sonnet 5.5 | - |
+| `fix` / `fix.expert` | Repair from error tail + probe report + top 3 matching past fixes | Sonnet / **Opus** | - |
+| `render.final` | 720p / 1080p, cached by code hash | - | yes |
+| `assemble` | Concat + narration + watermark (free tier) | - | yes |
+| `qa.final` (optional) | 6-frame review, advisory only | Sonnet 5.5 | - |
+| `deliver` | Upload, settle credits, outbox email | - | - |
+
+New routes, such as `scene.map` or `scene.chemistry`, can be added to the registry later without changing the engine.
+
+**Example graph** for *"Explain the Pythagorean theorem in 60 seconds"*. The planner chose these routes; it is not a fixed template.
+
+```mermaid
+flowchart LR
+    IN["intake"] --> PLN["plan"] --> RV["user_review"] --> NR["narrate"]
+    NR --> S1["s1 scene.template<br/>TitleCard"]
+    NR --> S2["s2 scene.diagram<br/>right triangle, labeled sides"]
+    NR --> S3["s3 scene.math<br/>a^2 + b^2 = c^2 by area squares"]
+    NR --> S4["s4 scene.graph<br/>3-4-5 worked example"]
+    S1 --> C1["check, preview, final"]
+    S2 --> C2["check, preview, qa, final"]
+    S3 --> C3["check, preview, qa, final"]
+    S4 --> C4["check, preview, qa, final"]
+    C1 --> AS["assemble"]
+    C2 --> AS
+    C3 --> AS
+    C4 --> AS
+    AS --> DL["deliver"]
+    C3 -.->|"failed twice: supervisor patch<br/>reroute to scene.template EquationSteps"| C3
+```
+
+### 3.4 Quality techniques the routes use
+
+1. **Intake before planning.** A vague prompt is fixed for a fraction of a cent, before the expensive planner runs.
+2. **Structured scene specs (JSON).** Each spec has goal, narration lines, layout zones, components and parameters, timed actions, and start/end state. Specs can be validated and edited, and they give each route an exact contract.
+3. **Manim knowledge packs (cached prompt prefix).**
+   - A general pack: API cheat sheet pinned to the installed Manim CE version, component catalog, layout rules, pitfalls.
+   - A small specialist pack per route: math, plotting, code.
+   - Cache reads cost about 5% of normal input price.
+4. **Tested component library.**
+   - Components: `TitleCard`, `BulletReveal`, `EquationSteps`, `AxesPlot`, `FlowDiagram`, `CodeBlock`, `Timeline`, `Comparison`, `Callout`, `ImageWithLabels`.
+   - `scene.template` needs no LLM, and other routes write only the novel parts.
+   - Far fewer render errors, many fewer output tokens, and a consistent look.
+5. **Layout grid.** Named zones (`title`, `main`, `left`, `right`, `caption`) mostly prevent overlap in advance rather than fixing it afterwards.
+6. **Narration first.** Real audio timings drive the animation timing, and too-long narration is caught before rendering.
+7. **Deterministic checks before AI review.** The lint and layout probe are free and exact. Vision QA only judges what code can't.
+8. **Fix memory.** Successful fixes are stored as *(error signature → change)* and offered for matching errors. Recurring ones are promoted into the pitfalls list.
+9. **Progressive output.** Scene previews appear live on the progress page. Refinements re-run only the affected scenes' sub-graphs.
+
+### 3.5 Evaluation set (4-5 prompts)
+
+A small fixed set, chosen so that every major route is exercised:
+
+| # | Prompt | Exercises |
+|---|---|---|
+| 1 | "Explain the Pythagorean theorem in 60 seconds" | `scene.math`, `scene.diagram`, template |
+| 2 | "What is a derivative? Show it as the slope of a curve" | `scene.graph`, narration timing |
+| 3 | "How does binary search work?" | `scene.code`, `scene.diagram` |
+| 4 | "How does photosynthesis work, for 10-year-olds" | `research`, `scene.diagram`, audience level |
+| 5 | "explain gravity" (deliberately vague) | `intake` clarification, planner choices |
+
+Tracked for each prompt:
+- Success without degradation.
+- Supervisor calls.
+- Cost (₹).
+- Time.
+- A quick manual 1-5 rating of the video.
+
+The set runs on demand before any change to prompts, routes, models or components, because each run spends real API credits.
+
+### 3.6 Durable engine for a dynamic graph
+
+The graph changes at runtime, so the engine stores it **event-sourced**: the initial graph plus an append-only list of patches. The current graph can always be rebuilt after a crash.
+
+The run-level status is shown to users. The node-level graph inside it is dynamic.
+
+```mermaid
+stateDiagram-v2
+    [*] --> UNDERSTANDING: prompt submitted
+    UNDERSTANDING --> NEEDS_INPUT: intake asks a question
+    NEEDS_INPUT --> UNDERSTANDING: user answers
+    UNDERSTANDING --> PLANNING
+    PLANNING --> AWAITING_APPROVAL: plan + graph valid
+    PLANNING --> FAILED: invalid after retry
+    AWAITING_APPROVAL --> PLANNING: regenerate with feedback
+    AWAITING_APPROVAL --> BUILDING: approved, credits reserved
+    AWAITING_APPROVAL --> DISCARDED: user discards
+    BUILDING --> NEEDS_INPUT: supervisor ask_user
+    BUILDING --> DELIVERING: all scenes final or degraded, assembled
+    BUILDING --> FAILED: over 30 percent of scenes failed
+    DELIVERING --> COMPLETED: uploaded, settled, email queued
+    BUILDING --> CANCELLED: user cancels
+    FAILED --> [*]
+    CANCELLED --> [*]
+    DISCARDED --> [*]
+    COMPLETED --> [*]
+```
+
+Engine rules:
+
+1. **Idempotent nodes.**
+   - Each node runs `(runId, nodeId, inputs) -> outputs`.
+   - Outputs are content-addressed artifacts, for example `scenes/<n>/code-<sha>.py` or `renders/<sha>.mp4`.
+   - Re-running a finished node is a no-op.
+2. **One transaction per transition.** Node completion, any applied patch, and enqueueing the newly ready nodes happen together, because pg-boss lives in the same Postgres. A crash can't lose or duplicate a transition.
+3. **Leases, not locks.**
+   - Each job has an expiry: 3 min for LLM nodes, 12 min for renders.
+   - A dead worker's job is re-delivered to another worker.
+   - This replaces today's in-memory `activeRuns` lock.
+4. **Retry policy per error class.**
+
+   | Error | Retry |
+   |---|---|
+   | Network, 429, 5xx, 529 overloaded | Exponential backoff with jitter, up to 5 times |
+   | Render OOM or timeout | Once at lower quality, then a supervisor event |
+   | Invalid model output | Once with the validation error in the prompt |
+   | Refusal | Server-side fallback model where supported, then a supervisor event |
+   | Budget exhausted | No retry: supervisor `accept_degraded` / `skip_node` |
+5. **Supervisor failure is safe.** If the supervisor call itself fails or returns an invalid patch, a code fallback applies a conservative default: `accept_degraded` for that scene. The run never hangs on the AI.
+6. **Degradation before failure.**
+   - The last version that rendered ships.
+   - Failing that, a title card with the scene's narration.
+   - Failing TTS, on-screen captions.
+   - Each degradation is shown to the user, with a partial refund.
+7. **Dead letters + watchdog.**
+   - Exhausted nodes go to `failed_nodes`, with a Sentry alert.
+   - A run with no progress for 30 min is failed, its credits are released, and an alert is raised.
+8. **Graceful shutdown.**
+   - On SIGTERM, workers stop taking jobs and wait up to 60 s for the current one.
+   - Anything unfinished expires and is retried.
+9. **Pluggable engine.** It sits behind a `Workflow` interface and can move to Temporal, Hatchet or Inngest later.
+
+### 3.7 Budgets
+
+- **Planning.** The cost of `intake` + `plan` (+ `research`) is charged at 3x when the plan is ready (small, roughly ₹2-10). **It is kept even if the plan is discarded** (decision). For the free video, planning + up to 3 regenerations are included.
+- **Build reservation.**
+  - On approval, `reserve = 3 × estimated graph cost × 1.3`.
+  - Each node's cost estimate comes from the registry and the cost history in `llm_calls`.
+- **Settlement.** `charge = 3 × actual cost` (never more than the reservation), and the rest is released.
+- **Enforcement.**
+  - Guardrails reject patches the remaining budget can't cover.
+  - When the budget runs low, the supervisor prefers cheaper routes, such as `scene.template` and `skip_node` for `qa.final`.
+
+### 3.8 Gemini storyboard sketches: dropped
+
+- **Extra cost and risk.** Claude can't generate images, so sketches need a second AI provider, key, bill and failure point.
+- **Weaker signal.** Manim can't reproduce a drawing exactly. Routes look at **real preview frames** of their own render instead.
+- **Plan review doesn't need them.** It shows structured scene cards, which users can edit more precisely than a drawing.
+- **A cheaper option exists.** If visuals are wanted during review, render a 480p first frame per scene from components.
+
+---
+
+## 4. Credits, free tier and payments (Razorpay)
+
+### 4.1 Pricing model
+
+- **1 credit = ₹1** (placeholder unit).
+- **Charge = 3 × actual AI cost**, where AI cost = Claude tokens (from `usage` × the price table) + Deepgram.
+  - The USD→INR rate is a config value, stored on each run.
+- **Credit packs**, for example ₹99 / ₹499 / ₹999. Bought credits never expire.
+- **GST is added at checkout.**
+  - Example: the ₹499 pack costs ₹499 + 18% GST = **₹588.82**. The receipt shows the GST breakdown.
+  - Charging GST requires a GSTIN; confirm with your accountant.
+  - Razorpay's fee (about 2%) comes out of the payment, and the 3x margin covers it.
+- **Estimate before approval.** The user sees, for example, "~38 credits (50 reserved, unused credits are returned)".
+
+| | Free | Paid (has bought credits) |
+|---|---|---|
+| Videos | **1 free video** per verified account | Unlimited while credits last |
+| Max duration / quality | 60 s, 720p, watermark | 5 min, 1080p, no watermark |
+| Watch | In the app only (stream) | In the app |
+| Download | **No** | Yes |
+| Share link | **No** | Yes (public page, revocable) |
+| Refinements / edits | Need credits | Credit-charged |
+| Plan regenerations | Up to 3 for the free video | Credit-charged |
+| Concurrent runs | 1 | 3 |
+| Queue | `free` (lower priority) | `paid` (higher priority) |
+| Retention | **Unlimited** | **Unlimited** |
+
+**Free tier, technically:**
+- The free video is internally a *grant* that covers one approved run within free-tier limits. There is no global daily cap.
+- Free playback uses a short-lived signed stream URL, `Content-Disposition: inline`, and no download button or share route.
+- A determined user can still screen-record or capture the stream. The **watermark** is the real protection, and buying credits removes it.
+- After buying credits, a user can pay to re-render the free video without a watermark at 1080p. This is a natural upsell.
+
+**Retention.** Final MP4s, plans and scene code are kept forever. Previews and scratch files are deleted after 14 days. A 60 s 720p video is about 5-10 MB, so R2's 10 GB free tier holds roughly 1,000-2,000 videos. After that, storage costs about $0.015 per GB per month, and downloads are free.
+
+**Abuse controls.** One free video per account is valuable, so these matter:
+- One free video per verified email, with disposable domains blocked.
+- Cloudflare Turnstile on signup and *Generate*.
+- Per-IP signup rate limits.
+- Device fingerprint as a soft signal.
+- An admin-only switch to pause free signups in an emergency.
+
+### 4.2 Data model (money-safe, append-only ledger)
+
+```mermaid
+erDiagram
+    users ||--o{ credit_ledger : has
+    users ||--o{ purchases : makes
+    users ||--o{ runs : owns
+    runs ||--o{ plans : versions
+    runs ||--o{ graph_events : evolves
+    runs ||--o{ nodes : contains
+    runs ||--o{ llm_calls : meters
+    runs ||--o{ artifacts : produces
+    runs ||--o{ notification_outbox : triggers
+    runs ||--o| share_links : exposes
+    purchases ||--o| credit_ledger : credits
+
+    users {
+        uuid id
+        string email
+        bool email_verified
+        string tier
+        bool free_video_used
+        int balance_cached
+    }
+    credit_ledger {
+        bigint id
+        uuid user_id
+        int delta
+        string kind
+        uuid run_id
+        string idempotency_key
+        timestamptz at
+    }
+    purchases {
+        uuid id
+        uuid user_id
+        string razorpay_order_id
+        string razorpay_payment_id
+        int base_paise
+        int gst_paise
+        int total_paise
+        int credits
+        string status
+    }
+    runs {
+        uuid id
+        uuid user_id
+        string status
+        bool is_free_video
+        jsonb brief
+        int credits_reserved
+        int credits_charged
+        numeric fx_usd_inr
+        string queue
+    }
+    plans {
+        uuid run_id
+        int version
+        jsonb scenes
+        int estimate_credits
+        bool approved
+    }
+    graph_events {
+        bigint seq
+        uuid run_id
+        string kind
+        jsonb patch
+        string actor
+    }
+    nodes {
+        uuid run_id
+        string node_id
+        string route
+        string status
+        int attempts
+        text last_error
+        string output_key
+    }
+    llm_calls {
+        bigint id
+        uuid run_id
+        string node_id
+        string model
+        int in_tokens
+        int out_tokens
+        int cache_read_tokens
+        numeric usd
+    }
+    artifacts {
+        uuid run_id
+        string key
+        string storage_key
+        string sha256
+        bigint bytes
+    }
+    notification_outbox {
+        uuid id
+        uuid user_id
+        string kind
+        jsonb payload
+        string status
+        int attempts
+        timestamptz next_try_at
+    }
+    share_links {
+        uuid run_id
+        string token
+        bool revoked
+    }
+    fix_memory {
+        bigint id
+        string error_signature
+        string manim_version
+        text change
+        int success_count
+    }
+```
+
+- `credit_ledger.kind` is one of `purchase | plan_charge | reserve | release | charge | refund | admin`.
+- The free video is tracked by `users.free_video_used` + `runs.is_free_video`. It never touches the money ledger. AI cost is still metered in `llm_calls`, so you can see what free videos cost you.
+- The balance is `SUM(delta)`, cached and updated in the same transaction.
+- Every ledger write has a unique `idempotency_key`, for example `reserve:<runId>` or `purchase:<razorpay_order_id>`.
+- **Reserve, then settle.**
+  - On approval, `reserve` with `SELECT ... FOR UPDATE`, so the balance can never go negative.
+  - On completion, `charge` (capped) + `release`.
+  - On failure, a full `release`; on degradation, a partial `refund`.
+- If a *free* video fails because of the system, `free_video_used` is reset, so the user gets their free video back.
+
+### 4.3 Purchase flow (Razorpay Orders + Checkout + webhook)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant W as web
+    participant RZ as Razorpay
+    participant DB as Postgres
+    U->>W: Buy 499 pack
+    W->>W: total = 499 + 18 percent GST = 588.82
+    W->>RZ: Orders API create (58882 paise, receipt = purchaseId, notes userId)
+    W->>DB: insert purchases (created, razorpay_order_id UNIQUE)
+    W-->>U: order_id + key_id
+    U->>RZ: Razorpay Checkout (UPI / card / netbanking)
+    RZ-->>U: payment_id + signature
+    U->>W: POST /api/payments/verify (order_id, payment_id, signature)
+    W->>W: HMAC-SHA256 check with key secret
+    W->>DB: TX: purchase paid + ledger +499 (key purchase:order_id) + balance
+    RZ->>W: webhook order.paid / payment.captured (X-Razorpay-Signature)
+    W->>W: verify with webhook secret
+    W->>DB: same idempotent TX (no-op if already credited)
+    W-->>RZ: 200
+    Note over W,DB: whichever path arrives first credits, the other is a no-op
+```
+
+- **Capture and reconciliation.** Payments are auto-captured. A daily job compares Razorpay's payments with `purchases`, credits any paid order that was missed, and alerts on mismatches.
+- **Receipts.** The receipt email shows the base price, GST and total. No card or UPI data ever reaches our servers.
+
+---
+
+## 5. Generate, close the tab, get an email
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant W as web
+    participant DB as Postgres (+pg-boss)
+    participant O as orchestrator-worker
+    participant S as render sandbox
+    participant N as notifier
+    participant M as Gmail SMTP
+
+    U->>W: Generate (prompt, length, quality) + Turnstile token
+    W->>DB: TX: check tier + free video / balance, insert run, enqueue intake
+    W-->>U: 202 runId, progress page (SSE)
+    O->>O: intake (Haiku), plan + graph (Opus)
+    O->>DB: TX: plan v1, AWAITING_APPROVAL, outbox plan_ready if no viewer
+    W-->>U: SSE plan ready, scene cards + estimate
+    U->>W: edit scenes, approve
+    W->>DB: TX: validate, reserve credits or consume free video, enqueue graph
+    Note over U: User may close the tab now
+    loop until graph complete
+        O->>DB: take ready nodes (lease)
+        O->>S: check / preview / render nodes
+        O->>O: AI routes, supervisor on exceptions
+        O->>DB: TX: node done, patches, enqueue next
+    end
+    O->>DB: TX: COMPLETED, settle, outbox video_ready
+    DB-->>W: NOTIFY run_events
+    W-->>U: SSE done + player (if tab still open)
+    N->>DB: claim outbox rows (FOR UPDATE SKIP LOCKED)
+    N->>M: send "Your video is ready" (link to app page)
+    N->>DB: mark sent (retry with backoff on failure)
+    U->>W: clicks email link, logs in, watches (paid: downloads / shares)
+```
+
+- **Live progress.**
+  - SSE fed by Postgres `LISTEN run_events`: route decisions, each scene's preview, and the final player.
+  - The browser falls back to polling `GET /api/runs/:id` every 5 s.
+  - Reopening later shows the current state.
+- **Plan-ready email.** Sent only if nobody is watching when the plan is ready. The same applies to `ask_user` questions from the supervisor.
+- **Transactional outbox.** Each email is written in the same transaction as the state change that triggers it, retried for 24 h, and sent at most once.
+- **Email via Gmail SMTP** (nodemailer, `smtp.gmail.com:465`, an app password from Google 2-Step Verification).
+  - Free, no branding. Sent from your Gmail address, with that address as reply-to.
+  - Consumer Gmail allows about 500 recipients a day. The notifier counts sends and prioritizes:
+    1. Video ready / failed.
+    2. Plan ready / question.
+    3. Receipts.
+    4. Low balance.
+  - **Recommendation:** use a dedicated Gmail account for the app instead of your personal one. That keeps your personal inbox and address separate, and if Google ever rate-limits automated sending, your personal account is unaffected.
+  - The address is configured only through env vars (`SMTP_USER`, `SMTP_APP_PASSWORD`) and is never hard-coded.
+  - Behind an `EmailProvider` interface, so moving to Resend or SES with your own domain later is a config change.
+- **Links.** Emails link to the app page, which requires login. Paid users get a *Download* button (short-lived R2 signed URL) and *Share* (revocable public page). Free users get the in-app player only.
+
+---
+
+## 6. Fault-tolerance matrix
+
+| Component / failure | Detection | Automatic recovery | User impact |
+|---|---|---|---|
+| `web` crash or deploy | compose healthcheck, Cloudflare | Restart; stateless | SSE reconnects; nothing lost |
+| Orchestrator crash mid-node | Job lease expiry | Re-delivered; nodes are idempotent; graph rebuilt from events | A few minutes of delay |
+| Supervisor call fails / invalid patch | Error / guardrail rejection | Conservative code default (`accept_degraded` for that scene) | Possibly a degraded scene + partial refund |
+| AI-planned graph invalid | Guardrail validation | Re-plan once with the errors, then fail with a full refund | Rare |
+| Render container OOM or timeout | Exit code / timeout | Lower quality, then supervisor re-route or simplify | Possibly a simpler scene |
+| Render escape attempt or network use | `--network none`, seccomp, non-root, read-only, gVisor (optional) | Container dies; node fails; security alert | Scene degraded |
+| Claude 429 / 529 / 5xx | SDK error | Backoff with jitter | Delay |
+| Claude outage (long) | Circuit breaker: more than 50% of calls failing in 5 min | Pause intake; runs wait; status banner | "Delayed" email after 1 h; no credits lost |
+| Claude refusal | `stop_reason: refusal` | Fallback model where supported, then supervisor | Rare; refund if it fails |
+| Deepgram down | Error / timeout | Retry; then captions with estimated timing | Degraded, partial refund |
+| Gmail SMTP error / daily limit | SMTP error / counter | Outbox retry with backoff for 24 h; priority order | Email later; in-app result is unaffected |
+| Razorpay webhook lost or duplicated | Reconciliation; unique `razorpay_order_id` | Verify path also credits; replays are no-ops | At worst, credits appear late |
+| User pays, then closes checkout before verify | Webhook | The webhook credits independently | None |
+| Postgres crash | Healthcheck | Restart (WAL recovery); workers reconnect | Short pause |
+| Disk full | Alert at 80% | Scratch cleanup; render cache LRU | None if caught early |
+| **Whole VM lost** (the single point of failure) | External uptime ping | Rebuild from IaC + compose (target under 1 h); restore Postgres from R2 backup + WAL; videos are safe in R2 | Downtime; runs resume from their last checkpoint; purchases re-credited by reconciliation |
+| Run stuck (bug) | Watchdog: no progress for 30 min | Fail, release credits (or restore the free video), alert | Failure email |
+| Runaway cost | Per-run budget, patch and supervisor limits, per-user rate limits, Anthropic Console spend limit as last resort | Degrade or stop | Bounded per run |
+
+**Removing the single point of failure later:**
+1. Split into 2 VMs: web, Postgres and notifier on one; orchestrator and renders on the other.
+2. Move to managed Postgres with high availability.
+3. Add worker VMs. No code change is needed.
+
+---
+
+## 7. Security summary
+
+- **Generated code** runs only in the render sandbox:
+  - No network and no secrets.
+  - CPU, memory, process and time caps.
+  - Read-only filesystem, non-root user, all extra privileges dropped.
+  - A fresh container every time.
+  - Optional gVisor.
+- **Docker access.** The worker reaches Docker only through a socket proxy (create, start, wait, remove only), with container options from a fixed template.
+- **AI-planned graphs** can only use registered routes and allowed patch actions. Guardrails validate everything, so the AI can't add arbitrary actions.
+- **No open ports** on the VM: Cloudflare Tunnel only, and SSH limited to your IP or Tailscale.
+- **Secrets** live in `.env` (`chmod 600`) or Docker secrets:
+  - Razorpay secrets only in `web`.
+  - Claude, Deepgram and SMTP credentials only in the worker and notifier.
+- **Payments.** Razorpay callbacks and webhooks are HMAC-verified. No payment instrument data is stored.
+- **Authorization.**
+  - Every API call checks `run.user_id = session.user`.
+  - Share pages use an unguessable, revocable token.
+  - Free-tier runs have no download or share routes at all.
+- **Prompt-injection hygiene.**
+  - User text is passed to models as delimited data.
+  - Supervisor and planner outputs are schema-validated.
+  - Generated code is never trusted.
+
+## 8. Observability
+
+- **Logs:** pino JSON with `runId`, `nodeId` and `route` on every line.
+- **Errors:** Sentry (free tier).
+- **Admin page** (`/admin`):
+  - Queue depth and runs by state.
+  - Per-run graph view with every planner and supervisor decision.
+  - Failed nodes.
+  - AI cost vs credits charged (confirms the 3x margin), and free-video cost per day.
+  - SMTP quota use.
+  - Eval results.
+- **Alerts:**
+  - Dead-letter nodes.
+  - Circuit breaker open.
+  - Disk above 80%.
+  - Backup missed.
+  - Daily AI spend above the threshold.
+  - Reconciliation mismatch.
+  - Free-signup spike.
+- **Initial SLOs:**
+  - 95% of runs complete without degradation.
+  - Email within 2 min of completion.
+  - No lost credits (daily ledger audit).
+
+---
+
+## 9. How today's code maps to the new design
+
+| Today | Becomes |
+|---|---|
+| Fixed phase list in `services/pipeline/export.ts` | Capability registry + AI-planned execution graph + executor + supervisor |
+| `phase1_research` + `phase2_storyboard` | `intake` (Haiku) + optional `research` (Sonnet) + `plan` (Opus) + `user_review` |
+| `services/nanobanana` (Gemini sketches) | Removed |
+| `phase3_5_complex_anim` (per-frame snippets) | Removed (component library + `scene.*` routes) |
+| `phase3_manim_codegen` (whole script) | One `scene.*` route per scene, chosen by the planner |
+| `phase4_manim_render` + repair loop | `check` / `preview` / `qa.visual` / `fix` nodes + supervisor patches + fix memory |
+| `phase5_video_critique` / `phase6_iteration` | `qa.visual` per scene + optional `qa.final` |
+| `phase7_export` + `phase9_audio` | `narrate` (first) + `assemble` |
+| `phase8_refinement` | Supervisor turns the request into a patch on the affected scenes' sub-graphs; charged at 3x |
+| `state.json` + `activeRuns` lock | Postgres `runs` / `plans` / `graph_events` / `nodes` + pg-boss leases |
+| Long-running API requests | `202` + SSE progress + email |
+| `services/llm/claude.ts` | Kept as the base; adds per-route model config, knowledge-pack caching and `llm_calls` metering |
+| `services/pipeline/render.ts` | `SandboxRunner` interface: `local` (dev, Windows) and `docker` (prod, capped) backends |
+
+## 10. Build order (each step needs your approval first)
+
+| # | Milestone | Main deliverables | Est. |
+|---|---|---|---|
+| 1 | Models + metering | Per-route model config, `llm_calls` cost logging (USD and INR), prompt caching. Measure cost per video | 1-2 d |
+| 2 | Sandbox runner | `SandboxRunner` (local + docker), render image (ARM), every execution routed through it | 2 d |
+| 3 | DB + graph engine | Postgres schema, pg-boss, event-sourced graph, executor, leases, retries, guardrails, watchdog | 5-6 d |
+| 4 | Quality foundation | Knowledge packs, component library (first 10), layout grid, lint + layout probe, 4-5 prompt eval set | 4-5 d |
+| 5 | AI orchestration | Capability registry, `intake`, `plan` (graph output), plan review UI, `narrate`, `scene.*` routes, `check` / `preview` / `qa` / `fix`, supervisor + patch actions, fix memory, degradation | 6-8 d |
+| 6 | Async UX | SSE with live graph and scene previews, outbox notifier (Gmail SMTP), emails, signed streams / downloads, share links | 2-3 d |
+| 7 | Auth + credits + Razorpay | Auth.js, free-video grant, ledger, plan charge / reserve / settle, tier limits, Razorpay orders (GST) + verify + webhooks + reconciliation | 4 d |
+| 8 | Deploy | Oracle VM, compose with limits, Cloudflare Tunnel, backups + WAL, alerts, admin page | 2-3 d |
+
+Total: about 6 weeks for one developer.
+
+## 11. Still open
+
+1. **Pack prices and the per-video cost estimate.** Set after milestone 1 measures real cost.
+2. **GSTIN.** Needed to charge GST; confirm with your accountant.
+
+The detailed technical design of the orchestration (routing, context management, step tracking, supervision) is in [`ORCHESTRATION.md`](ORCHESTRATION.md).
