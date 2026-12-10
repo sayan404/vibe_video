@@ -32,27 +32,36 @@ import { runComplexAnimationGenerator, formatSnippetsAsContext, type ComplexAnim
 import { synthesizeVoiceover } from "../gemini/voiceSynthesizer.js";
 import { hostPath, registerSandboxSessionRoot, runInSandboxOrThrow } from "../sandbox/runner.js";
 import { summarizeUsage, withUsageScope, type UsageSummary } from "../llm/usage.js";
+import { migrate } from "../db/migrations.js";
+import { BudgetExceededError, RunNotFoundError, StepFailedError } from "../orchestrator/errors.js";
+import { wakeWorkers, type NodeHandler } from "../orchestrator/executor.js";
+import { isExportPhaseId, NODE_DEFS, PHASE_IDS, type ExportPhaseId } from "../orchestrator/graph.js";
+import {
+  activate,
+  getRunWithNodes,
+  insertRun,
+  listRunIds,
+  listRunsWithNodes,
+  mergeArtifacts,
+  waitForNode,
+  type ClaimedNode,
+  type InitialNodeState,
+  type NodeRow,
+  type RunRow
+} from "../orchestrator/store.js";
 
 export const PipelineRunInputSchema = TopicResearchInputSchema;
 export type PipelineRunInput = TopicResearchInput;
 
-export type ExportPhaseId =
-  | "phase1_research"
-  | "phase2_storyboard"
-  | "phase3_5_complex_anim"
-  | "phase3_manim_codegen"
-  | "phase4_manim_render"
-  | "phase5_video_critique"
-  | "phase6_iteration"
-  | "phase7_export"
-  | "phase8_refinement"
-  | "phase9_audio";
+export type { ExportPhaseId } from "../orchestrator/graph.js";
+export { isExportPhaseId } from "../orchestrator/graph.js";
+export { RunBusyError, RunNotFoundError, StepFailedError } from "../orchestrator/errors.js";
 
-export type PhaseStatus = "pending" | "running" | "success" | "error";
+export type PhaseStatus = "pending" | "queued" | "running" | "success" | "error";
 
 export const PhaseRecordSchema = z
   .object({
-    status: z.enum(["pending", "running", "success", "error"]),
+    status: z.enum(["pending", "queued", "running", "success", "error"]),
     startedAt: z.string().optional(),
     finishedAt: z.string().optional(),
     error: z
@@ -95,6 +104,7 @@ export const PipelineRunStateSchema = z
 
 export type PipelineRunState = z.infer<typeof PipelineRunStateSchema>;
 
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -102,37 +112,11 @@ const RUNS_DIR = path.join(REPO_ROOT, "runs");
 // Every sandbox job of runs/<id>/ reuses that run's container (docker mode).
 registerSandboxSessionRoot(RUNS_DIR);
 
-function nowIso(): string {
-  return new Date().toISOString();
-}
-
-function initialPhases(): Record<ExportPhaseId, PhaseRecord> {
-  return {
-    phase1_research: { status: "pending" },
-    phase2_storyboard: { status: "pending" },
-    phase3_5_complex_anim: { status: "pending" },
-    phase3_manim_codegen: { status: "pending" },
-    phase4_manim_render: { status: "pending" },
-    phase5_video_critique: { status: "pending" },
-    phase6_iteration: { status: "pending" },
-    phase7_export: { status: "pending" },
-    phase8_refinement: { status: "pending" },
-    phase9_audio: { status: "pending" }
-  };
-}
-
 async function ensureDir(p: string): Promise<void> {
   await mkdir(p, { recursive: true });
 }
 
 const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export class RunNotFoundError extends Error {
-  constructor(runId: string) {
-    super(`Run not found: ${runId}`);
-    this.name = "RunNotFoundError";
-  }
-}
 
 export function isValidRunId(runId: string): boolean {
   return RUN_ID_RE.test(runId);
@@ -145,75 +129,6 @@ function runDir(runId: string): string {
   return path.join(RUNS_DIR, runId);
 }
 
-const PHASE_IDS = [
-  "phase1_research",
-  "phase2_storyboard",
-  "phase3_5_complex_anim",
-  "phase3_manim_codegen",
-  "phase4_manim_render",
-  "phase5_video_critique",
-  "phase6_iteration",
-  "phase7_export",
-  "phase8_refinement",
-  "phase9_audio"
-] as const satisfies readonly ExportPhaseId[];
-
-export class RunBusyError extends Error {
-  constructor(runId: string) {
-    super(`Run ${runId} is already being processed.`);
-    this.name = "RunBusyError";
-  }
-}
-
-// One pipeline operation per run at a time: concurrent operations would race on
-// state.json and on the shared media/ directory. Kept on globalThis so every route
-// handler (and dev hot reloads) sees the same set. Single-process only.
-const activeRuns: Set<string> = ((globalThis as any).__vvActiveRuns ??= new Set<string>());
-
-async function runExclusive<T>(runId: string, fn: () => Promise<T>): Promise<T> {
-  if (activeRuns.has(runId)) throw new RunBusyError(runId);
-  activeRuns.add(runId);
-  try {
-    return await fn();
-  } finally {
-    activeRuns.delete(runId);
-  }
-}
-
-export function isRunActive(runId: string): boolean {
-  return activeRuns.has(runId);
-}
-
-/**
- * Loads a run for display. A phase left as "running" while no job holds the run's lock
- * was orphaned (e.g. the server restarted mid-run); mark it as an error so the UI
- * stops waiting on it and it can be retried.
- */
-export async function getRunState(runId: string): Promise<PipelineRunState> {
-  const state = await loadRunState(runId);
-  if (activeRuns.has(runId)) return state;
-
-  let changed = false;
-  for (const record of Object.values(state.phases)) {
-    if (record.status === "running") {
-      record.status = "error";
-      record.finishedAt = nowIso();
-      record.error = { message: "Interrupted: the server stopped while this phase was running. Retry it." };
-      changed = true;
-    }
-  }
-  if (changed) await saveRunState(runId, state);
-  return state;
-}
-
-export function isExportPhaseId(phase: string): phase is ExportPhaseId {
-  return (PHASE_IDS as readonly string[]).includes(phase);
-}
-
-function statePath(runId: string): string {
-  return path.join(runDir(runId), "state.json");
-}
-
 async function readJson<T>(p: string): Promise<T> {
   const text = await readFile(p, "utf-8");
   return JSON.parse(text) as T;
@@ -221,52 +136,6 @@ async function readJson<T>(p: string): Promise<T> {
 
 async function writeJson(p: string, obj: unknown): Promise<void> {
   await writeFile(p, JSON.stringify(obj, null, 2), "utf-8");
-}
-
-export async function createRun(rawInput: unknown): Promise<PipelineRunState> {
-  const input = PipelineRunInputSchema.parse(rawInput);
-  const runId = randomUUID();
-  await ensureDir(runDir(runId));
-
-  const state: PipelineRunState = {
-    runId,
-    createdAt: nowIso(),
-    input,
-    phases: initialPhases(),
-    artifacts: {}
-  };
-
-  await writeJson(statePath(runId), state);
-  return state;
-}
-
-export async function loadRunState(runId: string): Promise<PipelineRunState> {
-  let raw: unknown;
-  try {
-    raw = await readJson<unknown>(statePath(runId));
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") throw new RunNotFoundError(runId);
-    throw e;
-  }
-  return PipelineRunStateSchema.parse(raw);
-}
-
-async function saveRunState(runId: string, state: PipelineRunState): Promise<void> {
-  await writeJson(statePath(runId), state);
-}
-
-async function setPhase(
-  runId: string,
-  phase: ExportPhaseId,
-  patch: Partial<PhaseRecord>
-): Promise<void> {
-  const state = await loadRunState(runId);
-  state.phases[phase] = { ...(state.phases[phase] ?? { status: "pending" }), ...patch };
-  // If a phase is restarted/rerun, ensure we don't keep a stale finishedAt.
-  if (patch.status === "running") {
-    state.phases[phase]!.finishedAt = undefined;
-  }
-  await saveRunState(runId, state);
 }
 
 async function writeArtifact(runId: string, relPath: string, data: string): Promise<string> {
@@ -283,26 +152,121 @@ async function writeArtifactJson(runId: string, relPath: string, obj: unknown): 
   return abs.replaceAll("\\", "/");
 }
 
-async function listRuns(): Promise<string[]> {
-  await ensureDir(RUNS_DIR);
-  const entries = await readdir(RUNS_DIR, { withFileTypes: true });
-  return entries.filter((e) => e.isDirectory()).map((e) => e.name);
+// -------------------------
+// Run state (Postgres)
+// -------------------------
+// Runs and their steps live in the database (services/orchestrator/store.ts); the
+// files a step produces stay in runs/<id>/ and the run records their paths.
+
+/**
+ * Applies migrations and imports runs that only exist as runs/<id>/state.json
+ * (created before the database). Once per process.
+ */
+export function ensureDatabaseReady(): Promise<void> {
+  const g = globalThis as { __vvDbReady?: Promise<void> };
+  g.__vvDbReady ??= (async () => {
+    await migrate();
+    await importLegacyRuns();
+  })().catch((e) => {
+    g.__vvDbReady = undefined; // try again on the next call
+    throw e;
+  });
+  return g.__vvDbReady;
 }
 
-export async function listRunStates(): Promise<PipelineRunState[]> {
-  const ids = await listRuns();
-  const states: PipelineRunState[] = [];
-  for (const id of ids) {
+async function importLegacyRuns(): Promise<void> {
+  await ensureDir(RUNS_DIR);
+  const dirs = (await readdir(RUNS_DIR, { withFileTypes: true })).filter((e) => e.isDirectory() && isValidRunId(e.name));
+  if (dirs.length === 0) return;
+  const known = await listRunIds();
+  let imported = 0;
+  for (const dir of dirs) {
+    if (known.has(dir.name)) continue;
+    let legacy: PipelineRunState;
     try {
-      states.push(await getRunState(id));
+      legacy = PipelineRunStateSchema.parse(await readJson<unknown>(path.join(RUNS_DIR, dir.name, "state.json")));
     } catch {
-      // ignore broken runs
+      continue; // no or unreadable state.json
+    }
+    const nodes: Partial<Record<ExportPhaseId, InitialNodeState>> = {};
+    for (const [id, rec] of Object.entries(legacy.phases)) {
+      if (!isExportPhaseId(id)) continue;
+      nodes[id] = {
+        status: rec.status === "success" ? "succeeded" : rec.status === "pending" || rec.status === "queued" ? "idle" : "failed",
+        startedAt: rec.startedAt,
+        finishedAt: rec.finishedAt,
+        error: rec.status === "running" ? "Interrupted: the server stopped while this phase was running. Retry it." : rec.error?.message,
+      };
+    }
+    if (await insertRun(dir.name, legacy.input, { createdAt: legacy.createdAt, artifacts: legacy.artifacts, nodes, actor: "system" })) {
+      imported++;
     }
   }
-  // newest first
-  states.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-  return states;
+  if (imported) console.log(`[DB] imported ${imported} run(s) from runs/*/state.json`);
 }
+
+function phaseRecord(n: NodeRow): PhaseRecord {
+  let status: PhaseStatus;
+  if (n.status === "succeeded") status = "success";
+  else if (n.status === "failed") status = "error";
+  else if (n.status === "running") status = "running";
+  else if (n.status === "ready" && n.attempts > 0) status = "running"; // waiting to retry
+  else if (n.status === "ready" || n.status === "pending") status = "queued";
+  else status = "pending";
+  return {
+    status,
+    startedAt: n.started_at?.toISOString(),
+    finishedAt: n.finished_at?.toISOString(),
+    error: status === "error" ? { message: n.last_error || "Failed" } : undefined,
+  };
+}
+
+function toRunState(run: RunRow, nodes: NodeRow[]): PipelineRunState {
+  const phases: Record<string, PhaseRecord> = {};
+  for (const id of PHASE_IDS) phases[id] = { status: "pending" };
+  for (const n of nodes) phases[n.node_id] = phaseRecord(n);
+  const artifacts: PipelineRunState["artifacts"] = {};
+  for (const [k, v] of Object.entries(run.artifacts ?? {})) {
+    if (typeof v === "string") (artifacts as Record<string, string>)[k] = v;
+  }
+  return {
+    runId: run.run_id,
+    createdAt: run.created_at.toISOString(),
+    input: run.input as PipelineRunInput,
+    phases,
+    artifacts,
+  };
+}
+
+export async function createRun(rawInput: unknown): Promise<PipelineRunState> {
+  const input = PipelineRunInputSchema.parse(rawInput);
+  await ensureDatabaseReady();
+  const runId = randomUUID();
+  await ensureDir(runDir(runId));
+  await insertRun(runId, input);
+  return await loadRunState(runId);
+}
+
+export async function loadRunState(runId: string): Promise<PipelineRunState> {
+  runDir(runId); // validates the id
+  await ensureDatabaseReady();
+  const { run, nodes } = await getRunWithNodes(runId);
+  return toRunState(run, nodes);
+}
+
+/** Same as loadRunState (interrupted steps are recovered by the watchdog, not on read). */
+export const getRunState = loadRunState;
+
+export async function listRunStates(): Promise<PipelineRunState[]> {
+  await ensureDatabaseReady();
+  return (await listRunsWithNodes()).map(({ run, nodes }) => toRunState(run, nodes));
+}
+
+/** Records the artifact paths of a (freshly loaded and updated) state. */
+async function saveArtifacts(runId: string, state: PipelineRunState): Promise<void> {
+  await mergeArtifacts(runId, state.artifacts);
+}
+
 
 async function findLatestFileRecursive(rootDir: string, ext: string): Promise<string | null> {
   type Best = { p: string; mtimeMs: number };
@@ -383,7 +347,7 @@ async function phase1(runId: string): Promise<TopicResearchOutput> {
   const p = await writeArtifactJson(runId, "phase1.research.json", out);
   const next = await loadRunState(runId);
   next.artifacts.researchJson = p;
-  await saveRunState(runId, next);
+  await saveArtifacts(runId, next);
   return out;
 }
 
@@ -396,7 +360,7 @@ async function phase2(runId: string): Promise<StoryboardOutput> {
   const p = await writeArtifactJson(runId, "phase2.storyboard.json", out);
   const next = await loadRunState(runId);
   next.artifacts.storyboardJson = p;
-  await saveRunState(runId, next);
+  await saveArtifacts(runId, next);
   return out;
 }
 
@@ -413,7 +377,7 @@ async function phase3_5(runId: string): Promise<ComplexAnimationOutput> {
     const p = await writeArtifactJson(runId, "phase3.5.snippets.json", out);
     const next = await loadRunState(runId);
     next.artifacts.complexSnippetsJson = p;
-    await saveRunState(runId, next);
+    await saveArtifacts(runId, next);
   }
 
   return out;
@@ -462,7 +426,7 @@ async function phase3(runId: string): Promise<{ pythonScript: string; savedTo: s
 
   const next = await loadRunState(runId);
   next.artifacts.manimCodePath = scriptOut.savedTo;
-  await saveRunState(runId, next);
+  await saveArtifacts(runId, next);
   console.log("[Phase3] State updated with manimCodePath.");
 
   return scriptOut;
@@ -509,7 +473,7 @@ async function phase4(runId: string): Promise<RenderMetadata> {
         // Update artifacts so we track the latest "best effort" code
         const update = await loadRunState(runId);
         update.artifacts.finalManimCodePath = repairPath;
-        await saveRunState(runId, update);
+        await saveArtifacts(runId, update);
         continue;
       }
       throw e;
@@ -544,7 +508,7 @@ async function phase4(runId: string): Promise<RenderMetadata> {
     next.artifacts.lastSilentVideoPath = video;
   }
 
-  await saveRunState(runId, next);
+  await saveArtifacts(runId, next);
 
   return meta;
 }
@@ -576,7 +540,7 @@ async function phase5(runId: string): Promise<VideoCritiqueOutput> {
 
   const next = await loadRunState(runId);
   next.artifacts.critiqueJson = critiquePath;
-  await saveRunState(runId, next);
+  await saveArtifacts(runId, next);
 
   return critique;
 }
@@ -631,7 +595,7 @@ async function phase6(runId: string): Promise<IterationOutput | null> {
         const update = await loadRunState(runId);
         update.artifacts.iterationJson = iterPath;
         update.artifacts.finalManimCodePath = refinedCodePath;
-        await saveRunState(runId, update);
+        await saveArtifacts(runId, update);
 
         await runManimRenderExecutor(
           { scriptPath: refinedCodePath, sceneName: "StoryboardScene", quality: "low", mediaDir },
@@ -651,7 +615,7 @@ async function phase6(runId: string): Promise<IterationOutput | null> {
     // If no issues, we still want to "Finalize" the original code if it hasn't been done
     const next = await loadRunState(runId);
     next.artifacts.finalManimCodePath = originalPath;
-    await saveRunState(runId, next);
+    await saveArtifacts(runId, next);
 
     try {
       await runManimRenderExecutor(
@@ -680,7 +644,7 @@ async function phase6(runId: string): Promise<IterationOutput | null> {
 
   const finalStateUpdate = await loadRunState(runId);
   finalStateUpdate.artifacts.lastSilentVideoPath = finalVideoDest.replaceAll("\\", "/");
-  await saveRunState(runId, finalStateUpdate);
+  await saveArtifacts(runId, finalStateUpdate);
 
   // Copy Voiceover (if exists) targetting "voiceover.txt"
   if (state.artifacts.voiceoverScriptPath) {
@@ -706,7 +670,7 @@ async function phase6(runId: string): Promise<IterationOutput | null> {
   finalState.artifacts.finalManimCodePath = finalCodeDest.replaceAll("\\", "/");
   finalState.artifacts.renderedVideoPath = finalVideoDest.replaceAll("\\", "/");
 
-  await saveRunState(runId, finalState);
+  await saveArtifacts(runId, finalState);
 
   // Return the iteration output (re-read from the saved iteration JSON) if the code changed.
   if (codeChanged) {
@@ -742,7 +706,7 @@ async function phase7(runId: string): Promise<void> {
   const readmePath = await writeArtifact(runId, "README.md", readme);
   next.artifacts.readmePath = readmePath;
 
-  await saveRunState(runId, next);
+  await saveArtifacts(runId, next);
 }
 
 async function phase9(runId: string): Promise<void> {
@@ -777,7 +741,7 @@ async function phase9(runId: string): Promise<void> {
   const next = await loadRunState(runId);
   next.artifacts.audioPath = audioAbsPath;
   next.artifacts.renderedVideoPath = finalVideoAbsPath; // Update to the one with audio
-  await saveRunState(runId, next);
+  await saveArtifacts(runId, next);
 }
 
 async function mergeAudioVideo(
@@ -812,19 +776,76 @@ export async function getRunUsage(runId: string): Promise<UsageSummary> {
   return await summarizeUsage(runDir(runId));
 }
 
+// -------------------------
+// Scheduling (the work itself runs in the pipeline worker, see services/orchestrator)
+// -------------------------
+
+/** Longest an API request waits for a single step it started (the step continues regardless). */
+const STEP_WAIT_MS = 3 * 60 * 60 * 1000;
+
+function notifyWorkers(): void {
+  if (!wakeWorkers()) {
+    console.warn("[Pipeline] No pipeline worker in this process; a separate worker (npm run worker) will pick the work up.");
+  }
+}
+
+/**
+ * Starts the full pipeline: schedules every Generate step that has not succeeded yet
+ * and returns. Throws RunNotFoundError / RunBusyError (so the API can answer 404 / 409).
+ * The worker runs the steps; progress and errors are visible in the run state.
+ */
+export async function startRunAll(runId: string): Promise<void> {
+  runDir(runId);
+  await ensureDatabaseReady();
+  await activate(runId, "run_all");
+  notifyWorkers();
+}
+
+/** Schedules one step and waits for it; throws its error if it fails. */
+async function runStepAndWait(runId: string, phase: ExportPhaseId, input?: Record<string, unknown>): Promise<PipelineRunState> {
+  runDir(runId);
+  await ensureDatabaseReady();
+  const generations = await activate(runId, [phase], input ? { inputs: { [phase]: input } } : {});
+  notifyWorkers();
+  const node = await waitForNode(runId, phase, generations[phase]!, { timeoutMs: STEP_WAIT_MS });
+  if (node.generation === generations[phase] && node.status === "failed") {
+    throw new StepFailedError(phase, node.last_error ?? "");
+  }
+  return await loadRunState(runId);
+}
+
 export async function runPhase(runId: string, phase: ExportPhaseId): Promise<PipelineRunState> {
   if (!isExportPhaseId(phase)) throw new Error(`Unsupported phase: ${phase}`);
-  await loadRunState(runId); // 404 before taking the lock
-  return await runExclusive(runId, () => runPhaseUnlocked(runId, phase));
+  if (phase === "phase8_refinement") throw new Error("Phase 8 requires a user prompt. Use runRefinement instead.");
+  return await runStepAndWait(runId, phase);
 }
 
-async function runPhaseUnlocked(runId: string, phase: ExportPhaseId): Promise<PipelineRunState> {
-  return await withUsageScope({ runDir: runDir(runId), phase }, () => runPhaseMetered(runId, phase));
+export async function runRefinement(runId: string, userPrompt: string): Promise<PipelineRunState> {
+  return await runStepAndWait(runId, "phase8_refinement", { prompt: userPrompt });
 }
 
-async function runPhaseMetered(runId: string, phase: ExportPhaseId): Promise<PipelineRunState> {
-  await setPhase(runId, phase, { status: "running", startedAt: nowIso(), error: undefined });
-  try {
+// -------------------------
+// Step handlers (called by the worker)
+// -------------------------
+
+function runBudgetUsd(): number {
+  const n = Number(process.env.VV_RUN_MAX_USD);
+  return Number.isFinite(n) && n > 0 ? n : 10;
+}
+
+/** Guardrail: a run never spends more than VV_RUN_MAX_USD on AI calls. */
+async function enforceRunBudget(runId: string): Promise<void> {
+  const spent = (await summarizeUsage(runDir(runId))).usd;
+  const cap = runBudgetUsd();
+  if (spent >= cap) throw new BudgetExceededError(spent, cap);
+}
+
+async function executePhaseNode(node: ClaimedNode): Promise<void> {
+  const { runId } = node;
+  const phase = node.nodeId;
+  if (!isExportPhaseId(phase)) throw new Error(`Unsupported phase: ${phase}`);
+  await enforceRunBudget(runId);
+  await withUsageScope({ runDir: runDir(runId), phase }, async () => {
     if (phase === "phase1_research") await phase1(runId);
     else if (phase === "phase2_storyboard") await phase2(runId);
     else if (phase === "phase3_5_complex_anim") await phase3_5(runId);
@@ -834,197 +855,97 @@ async function runPhaseMetered(runId: string, phase: ExportPhaseId): Promise<Pip
     else if (phase === "phase6_iteration") await phase6(runId);
     else if (phase === "phase7_export") await phase7(runId);
     else if (phase === "phase8_refinement") {
-      // refinement is usually triggered with a prompt via runRefinement
-      // this is just a fallback for manual trigger without prompt
-      throw new Error("Phase 8 requires a user prompt. Use runRefinement instead.");
-    }
-    else if (phase === "phase9_audio") await phase9(runId);
-    else throw new Error(`Unsupported phase: ${phase}`);
-
-    await setPhase(runId, phase, { status: "success", finishedAt: nowIso() });
-  } catch (e) {
-    await setPhase(runId, phase, {
-      status: "error",
-      finishedAt: nowIso(),
-      error: { message: e instanceof Error ? e.message : String(e) }
-    });
-    throw e;
-  }
-
-  return await loadRunState(runId);
-}
-
-/** Runs the whole pipeline for a run, holding the per-run lock until it finishes. */
-export async function runAll(runId: string): Promise<PipelineRunState> {
-  await loadRunState(runId);
-  return await runExclusive(runId, () => runAllUnlocked(runId));
-}
-
-/**
- * Starts the full pipeline in the background. Throws RunNotFoundError / RunBusyError
- * right away (so the API can answer 404 / 409); failures after that are recorded in
- * state.json and logged.
- */
-export async function startRunAll(runId: string): Promise<void> {
-  await loadRunState(runId);
-  // No await between the busy check and runExclusive taking the lock.
-  if (activeRuns.has(runId)) throw new RunBusyError(runId);
-  runExclusive(runId, () => runAllUnlocked(runId)).catch((err) => {
-    console.error(`[Pipeline] Background generation failed for ${runId}:`, err);
+      const prompt = typeof node.input.prompt === "string" ? node.input.prompt : "";
+      if (!prompt) throw new Error("Phase 8 requires a user prompt.");
+      await phase8(runId, prompt);
+    } else if (phase === "phase9_audio") await phase9(runId);
   });
 }
 
-async function runAllUnlocked(runId: string): Promise<PipelineRunState> {
-  // Define the ordered phase sequence
-  const phaseSequence: ExportPhaseId[] = [
-    "phase1_research",
-    "phase2_storyboard",
-    "phase3_5_complex_anim",
-    "phase3_manim_codegen",
-    "phase4_manim_render",
-    // "phase5_video_critique",
-    // "phase6_iteration",
-    "phase7_export",
-    "phase9_audio"
-  ];
+/** Handler per route, for the pipeline worker. */
+export const PIPELINE_HANDLERS: Record<string, NodeHandler> = Object.fromEntries(
+  PHASE_IDS.map((id) => [NODE_DEFS[id].route, executePhaseNode])
+);
 
-  // Load current state to check which phases have already succeeded
-  const currentState = await loadRunState(runId);
+async function phase8(runId: string, userPrompt: string): Promise<void> {
+  const state = await loadRunState(runId);
 
-  // Run through all phases in order, skipping those that already succeeded
-  for (const phase of phaseSequence) {
-    const phaseStatus = currentState.phases[phase]?.status;
+  // 1. Get current code
+  const currentCodePath = state.artifacts.finalManimCodePath || state.artifacts.manimCodePath;
+  if (!currentCodePath) throw new Error("No existing Manim code found to refine.");
+  const currentCode = await readFile(currentCodePath, "utf-8");
 
-    // Skip phases that already succeeded
-    if (phaseStatus === "success") {
-      console.log(`[Pipeline] Skipping ${phase} (already succeeded)`);
-      continue;
-    }
+  // 2. Load storyboard for context
+  if (!state.artifacts.storyboardJson) throw new Error("Storyboard missing.");
+  const storyboard = await readJson<any>(state.artifacts.storyboardJson);
 
-    // Run this phase (whether pending, error, or running)
-    console.log(`[Pipeline] Running ${phase}...`);
-    await runPhaseUnlocked(runId, phase);
+  // 3. AI Refinement & Render Loop (Max 5 retries)
+  const MAX_RETRIES = 5;
+  let lastError: string | undefined;
+  let currentAttemptCode = currentCode;
+  let refinedPath = "";
+  let video: string | undefined;
+  let meta: any;
 
-    // Reload state after each phase to get updated status
-    const updatedState = await loadRunState(runId);
+  const { runVideoRefinement } = await import("../gemini/videoRefinement.js");
+  const { runManimRenderExecutor } = await import("./render.js");
+  const mediaDir = path.join(runDir(runId), "media");
+  const refinedCount = Object.keys(state.phases).filter(k => k.startsWith("phase8")).length;
 
-    // If this phase failed, stop the pipeline
-    if (updatedState.phases[phase]?.status === "error") {
-      console.log(`[Pipeline] ${phase} failed, stopping pipeline.`);
-      return updatedState;
-    }
-  }
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    console.log(`[RunRefinement] Attempt ${attempt}/${MAX_RETRIES}`);
 
-  return await loadRunState(runId);
-}
+    try {
+      // AI Refinement
+      const refinedCode = await runVideoRefinement(
+        currentAttemptCode,
+        userPrompt,
+        storyboard,
+        state.artifacts.renderedVideoPath,
+        lastError
+      );
 
-export async function runRefinement(runId: string, userPrompt: string): Promise<PipelineRunState> {
-  await loadRunState(runId);
-  return await runExclusive(runId, () => runRefinementUnlocked(runId, userPrompt));
-}
+      // Save refined code
+      const filename = `refined_manim_${refinedCount}_att_${attempt}.py`;
+      refinedPath = await writeArtifact(runId, filename, refinedCode);
 
-async function runRefinementUnlocked(runId: string, userPrompt: string): Promise<PipelineRunState> {
-  return await withUsageScope({ runDir: runDir(runId), phase: "phase8_refinement" }, () =>
-    runRefinementMetered(runId, userPrompt)
-  );
-}
+      // Render refined video
+      meta = await runManimRenderExecutor(
+        { scriptPath: refinedPath, sceneName: "StoryboardScene", quality: "high", mediaDir },
+        { retries: 0 }
+      );
 
-async function runRefinementMetered(runId: string, userPrompt: string): Promise<PipelineRunState> {
-  const phase = "phase8_refinement";
-  await setPhase(runId, phase, { status: "running", startedAt: nowIso(), error: undefined });
+      const expectedPosix = path.join(mediaDir, "videos", `refined_manim_${refinedCount}_att_${attempt}`, "1080p60", "StoryboardScene.mp4").replaceAll("\\", "/");
+      video = (await stat(expectedPosix).then(() => expectedPosix).catch(() => undefined)) ??
+        (await findLatestFileRecursive(mediaDir, ".mp4") || undefined);
 
-  try {
-    const state = await loadRunState(runId);
-
-    // 1. Get current code
-    const currentCodePath = state.artifacts.finalManimCodePath || state.artifacts.manimCodePath;
-    if (!currentCodePath) throw new Error("No existing Manim code found to refine.");
-    const currentCode = await readFile(currentCodePath, "utf-8");
-
-    // 2. Load storyboard for context
-    if (!state.artifacts.storyboardJson) throw new Error("Storyboard missing.");
-    const storyboard = await readJson<any>(state.artifacts.storyboardJson);
-
-    // 3. AI Refinement & Render Loop (Max 5 retries)
-    const MAX_RETRIES = 5;
-    let lastError: string | undefined;
-    let currentAttemptCode = currentCode;
-    let refinedPath = "";
-    let video: string | undefined;
-    let meta: any;
-
-    const { runVideoRefinement } = await import("../gemini/videoRefinement.js");
-    const { runManimRenderExecutor } = await import("./render.js");
-    const mediaDir = path.join(runDir(runId), "media");
-    const refinedCount = Object.keys(state.phases).filter(k => k.startsWith("phase8")).length;
-
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-      console.log(`[RunRefinement] Attempt ${attempt}/${MAX_RETRIES}`);
-
-      try {
-        // AI Refinement
-        const refinedCode = await runVideoRefinement(
-          currentAttemptCode,
-          userPrompt,
-          storyboard,
-          state.artifacts.renderedVideoPath,
-          lastError
-        );
-
-        // Save refined code
-        const filename = `refined_manim_${refinedCount}_att_${attempt}.py`;
-        refinedPath = await writeArtifact(runId, filename, refinedCode);
-
-        // Render refined video
-        meta = await runManimRenderExecutor(
-          { scriptPath: refinedPath, sceneName: "StoryboardScene", quality: "high", mediaDir },
-          { retries: 0 }
-        );
-
-        const expectedPosix = path.join(mediaDir, "videos", `refined_manim_${refinedCount}_att_${attempt}`, "1080p60", "StoryboardScene.mp4").replaceAll("\\", "/");
-        video = (await stat(expectedPosix).then(() => expectedPosix).catch(() => undefined)) ??
-          (await findLatestFileRecursive(mediaDir, ".mp4") || undefined);
-
-        // If we reach here, it's a success!
-        break;
-      } catch (e) {
-        lastError = e instanceof Error ? e.message : String(e);
-        console.warn(`[RunRefinement] Attempt ${attempt} failed: ${lastError}`);
-        if (attempt === MAX_RETRIES) {
-          throw new Error(`Refined render failed after ${MAX_RETRIES} attempts. Last error: ${lastError}`);
-        }
-        // Prepare for next attempt: provide the failing code as context alongside the error
-        // Actually, currentAttemptCode should probably stay the original code OR the one that just failed?
-        // Let's use the one that just failed if we have it, so AI can fix its own mistake.
-        if (refinedPath) {
-          currentAttemptCode = await readFile(refinedPath, "utf-8");
-        }
+      // If we reach here, it's a success!
+      break;
+    } catch (e) {
+      lastError = e instanceof Error ? e.message : String(e);
+      console.warn(`[RunRefinement] Attempt ${attempt} failed: ${lastError}`);
+      if (attempt === MAX_RETRIES) {
+        throw new Error(`Refined render failed after ${MAX_RETRIES} attempts. Last error: ${lastError}`);
+      }
+      // Prepare for next attempt: provide the failing code as context alongside the error
+      // Actually, currentAttemptCode should probably stay the original code OR the one that just failed?
+      // Let's use the one that just failed if we have it, so AI can fix its own mistake.
+      if (refinedPath) {
+        currentAttemptCode = await readFile(refinedPath, "utf-8");
       }
     }
-
-    // 6. Update state
-    const next = await loadRunState(runId);
-    next.artifacts.finalManimCodePath = refinedPath;
-    if (video) {
-      next.artifacts.renderedVideoPath = video;
-      next.artifacts.lastSilentVideoPath = video;
-    }
-
-    // Save metadata
-    await writeArtifactJson(runId, `refined_render_${refinedCount}.json`, meta);
-
-    await saveRunState(runId, next);
-    await setPhase(runId, phase, { status: "success", finishedAt: nowIso() });
-
-    return await loadRunState(runId);
-  } catch (e) {
-    await setPhase(runId, phase, {
-      status: "error",
-      finishedAt: nowIso(),
-      error: { message: e instanceof Error ? e.message : String(e) }
-    });
-    throw e;
   }
+
+  // 6. Update state
+  const next = await loadRunState(runId);
+  next.artifacts.finalManimCodePath = refinedPath;
+  if (video) {
+    next.artifacts.renderedVideoPath = video;
+    next.artifacts.lastSilentVideoPath = video;
+  }
+
+  // Save metadata
+  await writeArtifactJson(runId, `refined_render_${refinedCount}.json`, meta);
+
+  await saveArtifacts(runId, next);
 }
-
-

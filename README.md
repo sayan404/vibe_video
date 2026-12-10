@@ -15,10 +15,11 @@ An automated educational video generation pipeline powered by **Claude**. It tra
 
 ## Prerequisites
 
-1.  **Node.js** (v18+)
-2.  **Python** (3.10+)
-3.  **FFmpeg** (Required by Manim)
-4.  **LaTeX** (Optional, but recommended for Manim text rendering)
+1.  **Node.js** (v20.12+)
+2.  **Postgres** (14+): a free Neon database works, or a local one in Docker
+3.  **Python** (3.10+)
+4.  **FFmpeg** (Required by Manim)
+5.  **LaTeX** (Optional, but recommended for Manim text rendering)
 
 ## Setup
 
@@ -72,6 +73,13 @@ Optional settings in `apps/web/.env`:
 - `VV_SANDBOX_MODE=local` (default) runs on your machine, which is fine for development.
 - `VV_SANDBOX_MODE=docker` runs every job of a run in that run's own container, which is created once and reused: new code from the AI is picked up from the run folder, a stopped container is started again, and a new one is made only when the render image changes. Idle containers are stopped after 10 minutes and removed after 24 hours. The container has no network, no secrets, and capped CPU, memory and processes. The container has a read-only system, runs as a non-root user, and sees only that run's folder. Build the image once with `npm run sandbox:build` (needs Docker). See `.env.example` for the limits.
 
+**Database and worker:** set `DATABASE_URL` in `apps/web/.env`. Runs, their steps and their history live in Postgres; the files each step produces stay in `runs/<id>/`. The tables are created automatically on first start (or run `npm run db:migrate`), and runs from before the database (`runs/*/state.json`) are imported once.
+
+- The pipeline runs in a **worker** that starts inside the web server, so `npm run dev:web` is all you need. Clicking Generate only schedules work; you can close the tab, and the run continues.
+- If the server crashes or restarts mid-run, the step it was on is retried by the next worker within about a minute, and finished steps are never redone.
+- Network errors and rate limits are retried with backoff; a run stops when its AI spend reaches `VV_RUN_MAX_USD`.
+- To run the worker as its own process: `VV_WORKER_IN_WEB=0` for the web app, plus `npm run worker`.
+
 ## Running the App
 
 ### Start the Dashboard
@@ -102,7 +110,10 @@ Open [http://localhost:3000](http://localhost:3000).
   - `nanobanana/`: Storyboard agent.
   - `critique/`: Video analysis agent.
   - `iteration/`: Refinement & Repair agents.
-  - `pipeline/`: Orchestratation logic (`export.ts`).
+  - `pipeline/`: The pipeline steps and the run API (`export.ts`).
+  - `orchestrator/`: The graph engine: steps and their order (`graph.ts`), run state and queue in Postgres (`store.ts`), the worker with leases, retries and watchdog (`executor.ts`).
+  - `db/`: Postgres connection and migrations.
+  - `sandbox/`: Runs renders and ffmpeg (local, or in a per-run Docker container).
 - `python/`: Manim renderer entrypoint.
 - `runs/`: Output artifacts for every run (git-ignored).
 

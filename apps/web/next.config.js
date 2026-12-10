@@ -15,6 +15,8 @@ const nextConfig = {
     // when the actual files are ".ts"/".tsx" in the workspace.
     config.resolve.extensionAlias ??= {};
     config.resolve.extensionAlias[".js"] = [".ts", ".tsx", ".js"];
+    // pg's optional native driver is never used; don't try to bundle it.
+    config.resolve.alias = { ...config.resolve.alias, "pg-native": false };
     return config;
   },
 };

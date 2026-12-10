@@ -277,7 +277,7 @@ stateDiagram-v2
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Q as pg-boss queue (llm / render / io)
+    participant Q as nodes table = queue (llm / render / io)
     participant X as Executor
     participant DB as Postgres
     participant CB as Context builder
@@ -285,7 +285,7 @@ sequenceDiagram
     participant AI as Claude / sandbox / TTS
     participant BB as Blackboard (artifacts)
 
-    Q->>X: job {runId, nodeId, attempt} (lease 3 or 12 min)
+    Q->>X: claim ready node (SKIP LOCKED), lease 60 s renewed every 20 s
     X->>DB: load node, check status
     alt already succeeded or superseded
         X->>Q: ack (idempotent no-op)
@@ -301,7 +301,7 @@ sequenceDiagram
         AI-->>H: result + usage
         H->>H: validate output against schema
         H->>BB: save output (content-addressed key)
-        X->>DB: TX: node succeeded + llm_calls cost + budget_updated<br/>+ decrement pending_deps of children + enqueue ready children<br/>+ NOTIFY run_events
+        X->>DB: TX: node succeeded + llm_calls cost + budget_updated<br/>+ decrement pending_deps of children + mark ready children
         X->>Q: ack
     end
     Note over X,DB: on error: classify, then TX failed_retryable (re-enqueue with backoff)<br/>or failed + event for the supervisor router
@@ -310,7 +310,7 @@ sequenceDiagram
 ### 4.4 Guarantees
 
 - **Exactly-once effects, at-least-once execution.** A job may run twice (lease expiry). Content-addressed outputs and the status check at the start make the second run harmless. Ledger writes use idempotency keys.
-- **Atomic transitions.** Finishing a node, saving its cost, unlocking its children and enqueueing them happen in **one transaction**. The pg-boss tables live in the same Postgres, so this is possible.
+- **Atomic transitions.** Finishing a node, saving its cost, unlocking its children and enqueueing them happen in **one transaction**. The node rows are themselves the queue, so this is possible.
 - **Crash recovery.** On restart nothing special runs. Expired leases re-deliver jobs, and `nodes` already holds the current state. `graph_events` can rebuild it if needed.
 - **Concurrency.**
   - Queues per resource class: `llm` (for example 6 parallel), `render` (2, the sandbox slots), `io` (4).
@@ -453,11 +453,11 @@ A user request such as *"slow down scene 2 and add a graph after it"*:
 | `services/orchestrator/registry.ts` | `RouteDef`s, route catalog text, cost estimates |
 | `services/orchestrator/compiler.ts` | Plan or patch → nodes and edges (recipes, superseding, version ids) |
 | `services/orchestrator/guardrails.ts` | Validation of plans and patches (section 5.3) |
-| `services/orchestrator/executor.ts` | pg-boss workers per resource class, leases, idempotency, transitions |
+| `services/orchestrator/executor.ts` | Workers per resource class, leases, retries, watchdog (built in milestone 3) |
 | `services/orchestrator/context.ts` | Context recipes, layer assembly, cache breakpoints, truncation |
 | `services/orchestrator/router.ts` | Event classification (section 5.1), batching, single flight |
 | `services/orchestrator/supervisor.ts` | Dossier building, supervisor call, patch retry, code defaults |
-| `services/orchestrator/tracking.ts` | `nodes` / `graph_events` writes, progress, `NOTIFY` |
+| `services/orchestrator/store.ts` | `runs` / `nodes` / `edges` / `graph_events` writes, claiming, transitions (built in milestone 3) |
 | `services/orchestrator/routes/*` | One handler per route (`intake`, `plan`, `scene.math`, ...) |
 | `services/memory/fixMemory.ts` | Error signatures, pg_trgm retrieval, upsert, promotion report |
 | `services/llm/claude.ts` (existing) | Model calls, structured output, usage → `llm_calls` |
@@ -473,4 +473,4 @@ A user request such as *"slow down scene 2 and add a graph after it"*:
 | Event-driven supervisor (short calls) | One long-running agent loop | Survives crashes (state is in the DB), cheaper (called only on exceptions), easy to bound |
 | Pull context by reference, fresh prompt per node | Shared growing chat history | Flat cost, cacheable, reproducible, no stale context |
 | Code-first event routing | Supervisor sees every event | Most events are routine; skipping the LLM saves cost and time |
-| Postgres + pg-boss engine | Temporal / Inngest | Zero extra services on the free VM; can be swapped later behind the `Workflow` interface |
+| Postgres engine (node rows are the queue) | pg-boss / Temporal / Inngest | Zero extra services on the free VM; step state and queue can never disagree; can be swapped later behind the `Workflow` interface |

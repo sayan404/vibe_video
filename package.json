@@ -11,16 +11,21 @@
     "dev:web": "npm --workspace apps/web run dev",
     "build:web": "npm --workspace apps/web run build",
     "start:web": "npm --workspace apps/web run start",
-    "sandbox:build": "docker build -f docker/render/Dockerfile -t vibe-video-render:latest python/manim_renderer"
+    "sandbox:build": "docker build -f docker/render/Dockerfile -t vibe-video-render:latest python/manim_renderer",
+    "worker": "tsx services/orchestrator/cli.ts worker",
+    "db:migrate": "tsx services/orchestrator/cli.ts migrate"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
     "@google/genai": "^1.39.0",
     "diff": "^8.0.0",
+    "pg": "^8.23.1",
     "zod": "^4.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15",
     "typescript": "^5.7.0"
   }
 }

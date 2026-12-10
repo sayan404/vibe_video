@@ -17,7 +17,7 @@ export type ExportPhaseId =
   | "phase9_audio";
 
 export type PhaseRecord = {
-  status: "pending" | "running" | "success" | "error";
+  status: "pending" | "queued" | "running" | "success" | "error";
   startedAt?: string;
   finishedAt?: string;
   error?: { message: string; details?: unknown };
@@ -67,6 +67,9 @@ export const VISIBLE_PHASES: ExportPhaseId[] = [
   "phase8_refinement",
   "phase9_audio"
 ];
+
+/** Steps of Generate; Refinement is optional (runs only on request), so it doesn't count toward progress. */
+const PROGRESS_PHASES = VISIBLE_PHASES.filter((p) => p !== "phase8_refinement");
 
 export function prettyPhase(id: string): string {
   return id.replace(/^phase\d+_/, "").replaceAll("_", " ");
@@ -407,7 +410,7 @@ export function ProjectProgressTracking({ runId, isDev = false }: { runId: strin
       if (cancelled) return;
       const phases = state ? Object.values(state.phases) : [];
       const busy =
-        phases.some(p => p.status === "running") ||
+        phases.some(p => p.status === "running" || p.status === "queued") ||
         // Freshly created run: the pipeline may not have marked a phase as running yet.
         (phases.length > 0 && phases.every(p => p.status === "pending"));
       timer = setTimeout(tick, busy ? 4000 : 30000);
@@ -418,8 +421,8 @@ export function ProjectProgressTracking({ runId, isDev = false }: { runId: strin
 
   const progress = useMemo(() => {
     if (!run) return 0;
-    const completed = VISIBLE_PHASES.filter(p => run.phases[p]?.status === "success").length;
-    return Math.floor((completed / VISIBLE_PHASES.length) * 100);
+    const completed = PROGRESS_PHASES.filter(p => run.phases[p]?.status === "success").length;
+    return Math.floor((completed / PROGRESS_PHASES.length) * 100);
   }, [run]);
 
   async function runPhase(phase: ExportPhaseId) {
@@ -444,7 +447,7 @@ export function ProjectProgressTracking({ runId, isDev = false }: { runId: strin
     );
   }
 
-  const isAnyPhaseRunning = Object.values(run.phases).some(p => p.status === "running");
+  const isAnyPhaseRunning = Object.values(run.phases).some(p => p.status === "running" || p.status === "queued");
 
   return (
     <div style={{ display: "grid", gap: 32 }}>
@@ -625,7 +628,7 @@ export function VideoEditor({ runId }: { runId: string }) {
     );
   }
 
-  const isProcessing = refining || Object.values(run.phases).some(p => p.status === "running");
+  const isProcessing = refining || Object.values(run.phases).some(p => p.status === "running" || p.status === "queued");
 
   return (
     <div style={{ display: "grid", gridTemplateColumns: "1fr 340px", gap: 32, minHeight: "80vh" }}>

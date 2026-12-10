@@ -65,7 +65,7 @@ flowchart TB
         WEB["web<br/>Next.js: UI + API + SSE + Razorpay webhooks<br/>1 CPU / 1.5 GB, stateless"]
         ORCH["orchestrator-worker<br/>Node: graph executor, planner + supervisor calls,<br/>route handlers, credit metering<br/>1 CPU / 2 GB"]
         MAILW["notifier<br/>(outbox -> Gmail SMTP)<br/>0.25 CPU / 256 MB"]
-        PG[("Postgres 16<br/>app data + pg-boss queue + graphs<br/>+ credit ledger + fix memory<br/>0.75 CPU / 3 GB")]
+        PG[("Postgres 16<br/>app data + step queue + graphs<br/>+ credit ledger + fix memory<br/>0.75 CPU / 3 GB")]
         PROXY["docker-socket-proxy<br/>(create / start / wait / rm only)"]
         subgraph SANDBOX["Per-step render containers (ephemeral)"]
             R1["render 1<br/>python + manim + ffmpeg + TeX<br/>+ component library<br/>--network none, 1.5 CPU / 6 GB,<br/>pids 256, read-only, non-root, timeout"]
@@ -150,7 +150,7 @@ flowchart LR
   - Turns the brief into scene specs, plus a **graph** of which routes build each scene and in what order.
   - Different topics get different graphs: a proof might use `scene.math` and `scene.diagram`, an algorithm `scene.code`, a short 30-second explainer only `scene.template`.
   - It can also skip what isn't needed. For example, a factual topic gets a `research` node, and a simple one doesn't.
-- **Executor (code).** Runs every node whose inputs are ready, as a pg-boss job, in parallel, limited by resource class (LLM slots versus render slots).
+- **Executor (code).** Runs every node whose inputs are ready, claimed straight from the `nodes` table, in parallel, limited by resource class (LLM slots versus render slots).
 - **Default handlers (code, no AI).** Handle the normal cases cheaply:
   - Success: schedule the dependent nodes.
   - Network error: retry.
@@ -304,7 +304,7 @@ Engine rules:
    - Each node runs `(runId, nodeId, inputs) -> outputs`.
    - Outputs are content-addressed artifacts, for example `scenes/<n>/code-<sha>.py` or `renders/<sha>.mp4`.
    - Re-running a finished node is a no-op.
-2. **One transaction per transition.** Node completion, any applied patch, and enqueueing the newly ready nodes happen together, because pg-boss lives in the same Postgres. A crash can't lose or duplicate a transition.
+2. **One transaction per transition.** Node completion, any applied patch, and queuing the newly ready nodes happen together, because the `nodes` table is itself the queue. A crash can't lose or duplicate a transition.
 3. **Leases, not locks.**
    - Each job has an expiry: 3 min for LLM nodes, 12 min for renders.
    - A dead worker's job is re-delivered to another worker.
@@ -331,6 +331,16 @@ Engine rules:
    - On SIGTERM, workers stop taking jobs and wait up to 60 s for the current one.
    - Anything unfinished expires and is retried.
 9. **Pluggable engine.** It sits behind a `Workflow` interface and can move to Temporal, Hatchet or Inngest later.
+
+**As built (milestone 3).** Code: `services/orchestrator/` (`store.ts`, `executor.ts`, `graph.ts`, `errors.ts`), `services/db/`.
+- **The `nodes` table is the queue** (no pg-boss). A worker claims a `ready` row with `FOR UPDATE SKIP LOCKED`. The step's state and its queue entry are the same row, so they can never disagree.
+- **Leases** are 60 s, renewed every 20 s while the step runs; a dead worker's step is re-queued within about a minute. A separate *maximum step time* (3 h) catches a step that is alive but stuck.
+- **State changes of one run are serialized** by locking its `runs` row, so two steps finishing together can't leave the run stuck as "active".
+- **Retries:** transient errors up to 5 tries (backoff 5 s, 10 s, 20 s...), a render timeout once, budget and other errors never (the steps already contain their own AI repair loops).
+- **Budget guardrail:** a run stops when its AI spend reaches `VV_RUN_MAX_USD` (default $10).
+- **Serverless-friendly:** with no scheduled work the worker sends no queries, so a Neon database can suspend; the API wakes the worker when it schedules work. No LISTEN/NOTIFY is used, because Neon's pooled endpoint doesn't support it (milestone 6's live progress will poll or use the direct endpoint).
+- **Where the worker runs:** inside the web server by default (`apps/web/instrumentation.ts`), or separately with `npm run worker` and `VV_WORKER_IN_WEB=0`.
+- **Generate** runs today's fixed chain (research, storyboard, snippets, code, render, export, audio). Milestone 5 swaps in the AI-planned graph; the engine stays.
 
 ### 3.7 Budgets
 
@@ -572,7 +582,7 @@ sequenceDiagram
     autonumber
     actor U as User
     participant W as web
-    participant DB as Postgres (+pg-boss)
+    participant DB as Postgres (nodes = queue)
     participant O as orchestrator-worker
     participant S as render sandbox
     participant N as notifier
@@ -715,7 +725,7 @@ sequenceDiagram
 | `phase5_video_critique` / `phase6_iteration` | `qa.visual` per scene + optional `qa.final` |
 | `phase7_export` + `phase9_audio` | `narrate` (first) + `assemble` |
 | `phase8_refinement` | Supervisor turns the request into a patch on the affected scenes' sub-graphs; charged at 3x |
-| `state.json` + `activeRuns` lock | Postgres `runs` / `plans` / `graph_events` / `nodes` + pg-boss leases |
+| `state.json` + `activeRuns` lock | Postgres `runs` / `plans` / `graph_events` / `nodes` (the node rows are the queue, with leases) |
 | Long-running API requests | `202` + SSE progress + email |
 | `services/llm/claude.ts` | Kept as the base; adds per-route model config, knowledge-pack caching and `llm_calls` metering |
 | `services/pipeline/render.ts` | `SandboxRunner` interface: `local` (dev, Windows) and `docker` (prod, capped) backends |
@@ -726,7 +736,7 @@ sequenceDiagram
 |---|---|---|---|
 | 1 | Models + metering | Per-route model config, `llm_calls` cost logging (USD and INR), prompt caching. Measure cost per video | 1-2 d |
 | 2 | Sandbox runner | `SandboxRunner` (local + docker), render image (ARM), every execution routed through it | 2 d |
-| 3 | DB + graph engine | Postgres schema, pg-boss, event-sourced graph, executor, leases, retries, guardrails, watchdog | 5-6 d |
+| 3 | DB + graph engine | Postgres schema, node-table queue, event-sourced graph, executor, leases, retries, guardrails, watchdog | 5-6 d |
 | 4 | Quality foundation | Knowledge packs, component library (first 10), layout grid, lint + layout probe, 4-5 prompt eval set | 4-5 d |
 | 5 | AI orchestration | Capability registry, `intake`, `plan` (graph output), plan review UI, `narrate`, `scene.*` routes, `check` / `preview` / `qa` / `fix`, supervisor + patch actions, fix memory, degradation | 6-8 d |
 | 6 | Async UX | SSE with live graph and scene previews, outbox notifier (Gmail SMTP), emails, signed streams / downloads, share links | 2-3 d |
