@@ -68,6 +68,10 @@ Optional settings in `apps/web/.env`:
 
 **Cost metering:** every Claude call and TTS request is logged with its token counts and cost to `runs/<runId>/usage.jsonl`. The run page shows the total in USD, INR and credits (3x cost), broken down by phase. Set `VV_USD_INR` to the current exchange rate. Claude reads images but not video, so the critique and refinement phases send still frames extracted from the render with FFmpeg.
 
+**Render sandbox:** the Manim script is AI-generated, so every render and every ffmpeg/ffprobe step goes through `services/sandbox/runner.ts`.
+- `VV_SANDBOX_MODE=local` (default) runs on your machine, which is fine for development.
+- `VV_SANDBOX_MODE=docker` runs every job of a run in that run's own container, which is created once and reused: new code from the AI is picked up from the run folder, a stopped container is started again, and a new one is made only when the render image changes. Idle containers are stopped after 10 minutes and removed after 24 hours. The container has no network, no secrets, and capped CPU, memory and processes. The container has a read-only system, runs as a non-root user, and sees only that run's folder. Build the image once with `npm run sandbox:build` (needs Docker). See `.env.example` for the limits.
+
 ## Running the App
 
 ### Start the Dashboard

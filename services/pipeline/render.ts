@@ -1,8 +1,7 @@
-import { spawn } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { buildRenderEnv, hostPath, runInSandbox } from "../sandbox/runner.js";
 
 export const RenderMetadataSchema = z
   .object({
@@ -50,14 +49,14 @@ export interface ManimRenderInput {
    * Default: "python/manim_renderer/media"
    */
   mediaDir?: string;
+  /**
+   * Directory the render may access (mounted at /work in docker mode). Must contain
+   * scriptPath and mediaDir. Default: the parent of mediaDir (the run directory).
+   */
+  workDir?: string;
 }
 
 export interface ManimRenderOptions {
-  /**
-   * Python executable to use.
-   * Default: process.env.PYTHON or "python"
-   */
-  pythonBin?: string;
   /**
    * Timeout per attempt.
    * Default: 10 minutes
@@ -79,84 +78,36 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function makeArgs(input: Required<ManimRenderInput>): string[] {
-  const __filename = fileURLToPath(import.meta.url);
-  const __dirname = path.dirname(__filename);
-  const repoRoot = path.resolve(__dirname, "..", "..");
-  const entrypoint = path.join(repoRoot, "python", "manim_renderer", "render_entrypoint.py");
-  return [
-    entrypoint,
-    "--script",
-    input.scriptPath,
-    "--scene",
-    input.sceneName,
-    "--quality",
-    input.quality,
-    "--media_dir",
-    input.mediaDir
-  ];
-}
-
 async function ensureDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true });
 }
 
-/**
- * The rendered script is AI-generated (and can be steered by user prompts), so it
- * must never see our credentials. Strip anything that looks like a secret from the
- * environment handed to the Python/Manim process.
- *
- * NOTE: this is defence-in-depth, not a sandbox. Production rendering should run in
- * an isolated container with no network access.
- */
-const SECRET_ENV_PATTERN = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION|DATABASE_URL|DSN)/i;
-
-export function buildRenderEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(base)) {
-    if (v === undefined) continue;
-    if (SECRET_ENV_PATTERN.test(k)) continue;
-    env[k] = v;
-  }
-  env.PYTHONUTF8 = "1";
-  return env as NodeJS.ProcessEnv;
-}
+// Kept for callers that imported it from here; the sandbox owns it now.
+export { buildRenderEnv };
 
 async function runOnce(
-  pythonBin: string,
-  args: string[],
+  input: Required<ManimRenderInput>,
   timeoutMs: number
 ): Promise<{ rawStdout: string; rawStderr: string; exitCode: number | null; timedOut: boolean }> {
-  return await new Promise((resolve) => {
-    const child = spawn(pythonBin, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: buildRenderEnv()
-    });
-
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-
-    const t = setTimeout(() => {
-      timedOut = true;
-      // Best-effort kill; on Windows this may not kill subprocess tree, but it will stop the entrypoint.
-      child.kill("SIGKILL");
-    }, timeoutMs);
-
-    child.stdout?.setEncoding("utf-8");
-    child.stderr?.setEncoding("utf-8");
-    child.stdout?.on("data", (d) => {
-      stdout += String(d);
-    });
-    child.stderr?.on("data", (d) => {
-      stderr += String(d);
-    });
-
-    child.on("close", (code) => {
-      clearTimeout(t);
-      resolve({ rawStdout: stdout, rawStderr: stderr, exitCode: code, timedOut });
-    });
+  // The script is AI-generated: it runs only inside the sandbox (see services/sandbox).
+  const result = await runInSandbox({
+    tool: "render",
+    label: "manim-render",
+    workDir: input.workDir,
+    timeoutMs,
+    args: [
+      "--script", hostPath(input.scriptPath),
+      "--scene", input.sceneName,
+      "--quality", input.quality,
+      "--media_dir", hostPath(input.mediaDir),
+    ],
   });
+  return {
+    rawStdout: result.stdout.toString("utf-8"),
+    rawStderr: result.stderr,
+    exitCode: result.exitCode,
+    timedOut: result.timedOut,
+  };
 }
 
 /**
@@ -177,17 +128,16 @@ export async function runManimRenderExecutor(
     scriptPath: input.scriptPath ?? "python/manim_renderer/storyboard_scene.py",
     sceneName: input.sceneName ?? "StoryboardScene",
     quality: input.quality ?? "low",
-    mediaDir: input.mediaDir ?? "python/manim_renderer/media"
+    mediaDir: input.mediaDir ?? "python/manim_renderer/media",
+    workDir: ""
   };
+  resolved.workDir = input.workDir ?? path.dirname(path.resolve(resolved.mediaDir));
 
   await ensureDir(resolved.mediaDir);
 
-  const pythonBin = options.pythonBin ?? process.env.PYTHON ?? "python";
   const timeoutMs = options.timeoutMs ?? 10 * 60 * 1000;
   const retries = options.retries ?? 1;
   const backoffMs = options.backoffMs ?? 1500;
-
-  const args = makeArgs(resolved);
 
   let lastError: unknown = undefined;
 
@@ -196,11 +146,7 @@ export async function runManimRenderExecutor(
       await sleep(attempt * backoffMs);
     }
 
-    const { rawStdout, rawStderr, exitCode, timedOut } = await runOnce(
-      pythonBin,
-      args,
-      timeoutMs
-    );
+    const { rawStdout, rawStderr, exitCode, timedOut } = await runOnce(resolved, timeoutMs);
 
     if (timedOut) {
       lastError = new Error(`MANIM_RENDER_TIMEOUT after ${timeoutMs}ms`);

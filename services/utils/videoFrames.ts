@@ -1,32 +1,30 @@
-import { spawn } from "node:child_process";
+import path from "node:path";
 import type { ClaudeImage } from "../llm/claude.js";
+import { hostPath, runInSandboxOrThrow, type HostPath, type SandboxTool } from "../sandbox/runner.js";
 
 /**
  * Claude reads images, not video: these helpers turn a rendered MP4 into a handful
- * of still frames (JPEG, base64) using the ffmpeg/ffprobe the pipeline already needs.
+ * of still frames (JPEG, base64) with ffmpeg/ffprobe, run in the sandbox (in docker
+ * mode, inside the run's own container) with access limited to the video's folder.
  */
 
-function run(cmd: string, args: string[]): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
-    const out: Buffer[] = [];
-    let err = "";
-    proc.stdout.on("data", (d: Buffer) => out.push(d));
-    proc.stderr.on("data", (d) => (err += String(d)));
-    proc.on("error", reject);
-    proc.on("close", (code) => {
-      if (code === 0) resolve(Buffer.concat(out));
-      else reject(new Error(`${cmd} exited with ${code}: ${err.slice(-500)}`));
-    });
+async function run(tool: SandboxTool, videoPath: string, args: Array<string | HostPath>): Promise<Buffer> {
+  const result = await runInSandboxOrThrow({
+    tool,
+    label: `frames-${tool}`,
+    workDir: path.dirname(path.resolve(videoPath)),
+    timeoutMs: 60 * 1000,
+    args,
   });
+  return result.stdout;
 }
 
 export async function probeDurationSeconds(videoPath: string): Promise<number> {
-  const out = await run("ffprobe", [
+  const out = await run("ffprobe", videoPath, [
     "-v", "error",
     "-show_entries", "format=duration",
     "-of", "default=noprint_wrappers=1:nokey=1",
-    videoPath,
+    hostPath(videoPath),
   ]);
   const seconds = Number(out.toString().trim());
   if (!Number.isFinite(seconds) || seconds <= 0) throw new Error(`Could not read duration of ${videoPath}`);
@@ -35,10 +33,10 @@ export async function probeDurationSeconds(videoPath: string): Promise<number> {
 
 /** Grabs one JPEG frame at `seconds`, scaled to `width` px wide. */
 export async function grabFrame(videoPath: string, seconds: number, width = 960): Promise<string> {
-  const jpeg = await run("ffmpeg", [
+  const jpeg = await run("ffmpeg", videoPath, [
     "-v", "error",
     "-ss", seconds.toFixed(2),
-    "-i", videoPath,
+    "-i", hostPath(videoPath),
     "-frames:v", "1",
     "-vf", `scale=${width}:-2`,
     "-f", "image2pipe",

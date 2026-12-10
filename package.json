@@ -10,7 +10,8 @@
     "typecheck:web": "tsc -p apps/web/tsconfig.json --noEmit",
     "dev:web": "npm --workspace apps/web run dev",
     "build:web": "npm --workspace apps/web run build",
-    "start:web": "npm --workspace apps/web run start"
+    "start:web": "npm --workspace apps/web run start",
+    "sandbox:build": "docker build -f docker/render/Dockerfile -t vibe-video-render:latest python/manim_renderer"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",

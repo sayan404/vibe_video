@@ -30,7 +30,7 @@ import { runIterationEngine, type IterationOutput } from "../iteration/refine.js
 import { runRepairEngine } from "../iteration/repair.js";
 import { runComplexAnimationGenerator, formatSnippetsAsContext, type ComplexAnimationOutput } from "../gemini/complexAnimationGenerator.js";
 import { synthesizeVoiceover } from "../gemini/voiceSynthesizer.js";
-import { spawn } from "node:child_process";
+import { hostPath, registerSandboxSessionRoot, runInSandboxOrThrow } from "../sandbox/runner.js";
 import { summarizeUsage, withUsageScope, type UsageSummary } from "../llm/usage.js";
 
 export const PipelineRunInputSchema = TopicResearchInputSchema;
@@ -99,6 +99,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const RUNS_DIR = path.join(REPO_ROOT, "runs");
+// Every sandbox job of runs/<id>/ reuses that run's container (docker mode).
+registerSandboxSessionRoot(RUNS_DIR);
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -769,7 +771,7 @@ async function phase9(runId: string): Promise<void> {
   const finalVideoRelPath = "final_with_audio.mp4";
   const finalVideoAbsPath = path.join(runDir(runId), finalVideoRelPath).replaceAll("\\", "/");
 
-  await mergeAudioVideo(sourceVideoPath, actualAudioPath, finalVideoAbsPath);
+  await mergeAudioVideo(runDir(runId), sourceVideoPath, actualAudioPath, finalVideoAbsPath);
 
   // 3. Update state
   const next = await loadRunState(runId);
@@ -778,37 +780,31 @@ async function phase9(runId: string): Promise<void> {
   await saveRunState(runId, next);
 }
 
-async function mergeAudioVideo(videoPath: string, audioPath: string, outputPath: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    console.log(`[FFmpeg] Merging audio and video...`);
-    // -i video -i audio -c:v copy -c:a aac -map 0:v:0 -map 1:a:0 -shortest final.mp4
-    const args = [
+async function mergeAudioVideo(
+  workDir: string,
+  videoPath: string,
+  audioPath: string,
+  outputPath: string
+): Promise<void> {
+  console.log(`[FFmpeg] Merging audio and video...`);
+  await runInSandboxOrThrow({
+    tool: "ffmpeg",
+    label: "merge-audio",
+    workDir,
+    timeoutMs: 5 * 60 * 1000,
+    args: [
       "-y", // overwrite
-      "-i", videoPath,
-      "-i", audioPath,
+      "-i", hostPath(videoPath),
+      "-i", hostPath(audioPath),
       "-c:v", "copy",
       "-c:a", "aac",
       "-map", "0:v:0",
       "-map", "1:a:0",
       "-shortest",
-      outputPath
-    ];
-
-    const proc = spawn("ffmpeg", args);
-
-    let stderr = "";
-    proc.stderr?.on("data", (d) => { stderr += String(d); });
-
-    proc.on("close", (code) => {
-      if (code === 0) {
-        console.log(`[FFmpeg] ✓ Merge successful: ${outputPath}`);
-        resolve();
-      } else {
-        console.error(`[FFmpeg] Merge failed (exit ${code}): ${stderr}`);
-        reject(new Error(`FFmpeg merge failed: ${stderr}`));
-      }
-    });
+      hostPath(outputPath),
+    ],
   });
+  console.log(`[FFmpeg] ✓ Merge successful: ${outputPath}`);
 }
 
 /** AI cost of a run so far (Claude + TTS), with INR and credit figures. */

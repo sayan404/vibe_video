@@ -107,16 +107,20 @@ async function synthesizeVoiceoverGTTS(text: string, outputPath: string) {
 async function synthesizeVoiceoverWindows(text: string, outputPath: string) {
     console.log(`[VoiceSynthesizer] Synthesizing with Windows Native (SAPI)...`);
     return new Promise<string>((resolve, reject) => {
-        // PowerShell script to use System.Speech
+        // PowerShell script to use System.Speech. The narration is AI-generated, so it is
+        // passed through environment variables, never interpolated into the script.
         const psScript = `
             Add-Type -AssemblyName System.Speech;
             $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer;
-            $synth.SetOutputToWaveFile('${outputPath.replace(/\.mp3$/, ".wav")}');
-            $synth.Speak("${text.replace(/"/g, '`"').replace(/\$/g, '`$')}");
+            $synth.SetOutputToWaveFile($env:VV_TTS_OUTPUT);
+            $synth.Speak($env:VV_TTS_TEXT);
             $synth.Dispose();
         `;
 
-        const child = spawn("powershell", ["-Command", psScript]);
+        const child = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", psScript], {
+            env: { ...process.env, VV_TTS_TEXT: text, VV_TTS_OUTPUT: outputPath.replace(/\.mp3$/, ".wav") },
+            windowsHide: true,
+        });
         child.on("close", (code) => {
             if (code === 0) {
                 console.log(`[VoiceSynthesizer] ✓ Windows voiceover saved (as WAV).`);
