@@ -359,10 +359,22 @@ Engine rules:
 - **1 credit = ₹1** (placeholder unit).
 - **Charge = 3 × actual AI cost**, where AI cost = Claude tokens (from `usage` × the price table) + Deepgram.
   - The USD→INR rate is a config value, stored on each run.
-- **Credit packs**, for example ₹99 / ₹499 / ₹999. Bought credits never expire.
+- **Credit packs are data, not code.** They live in a `credit_packs` table (id, name, price in paise, credits, active, sort order) and can be changed from the admin page without a deploy.
+  - Checkout always reads the price from the table, never from the browser.
+  - A purchase stores the pack's price and credits as they were at that moment, so later price changes never alter past receipts.
+  - Standard packs to start with (seeded; change any time):
+
+    | Pack | Price (excl. GST) | Credits | Bonus |
+    |---|---|---|---|
+    | Starter | ₹99 | 100 | — |
+    | Creator | ₹499 | 525 | +5% |
+    | Pro | ₹999 | 1,100 | +10% |
+
+  - Bought credits never expire.
 - **GST is added at checkout.**
   - Example: the ₹499 pack costs ₹499 + 18% GST = **₹588.82**. The receipt shows the GST breakdown.
-  - Charging GST requires a GSTIN; confirm with your accountant.
+  - The rate and business details come from config: `VV_GST_RATE` (default 0.18), `VV_GSTIN`, `VV_BUSINESS_NAME`, `VV_BUSINESS_STATE`.
+  - **Until the real GSTIN is known, a dummy one is used: `29ABCDE1234F1Z5`** (sample format, not a registered number). Receipts made with it are marked "TEST". The app refuses to start Razorpay **live** mode while the GSTIN is still the dummy, so real payments can't be taken with it.
   - Razorpay's fee (about 2%) comes out of the payment, and the 3x margin covers it.
 - **Estimate before approval.** The user sees, for example, "~38 credits (50 reserved, unused credits are returned)".
 
@@ -725,7 +737,7 @@ Total: about 6 weeks for one developer.
 
 ## 11. Still open
 
-1. **Pack prices and the per-video cost estimate.** Set after milestone 1 measures real cost.
-2. **GSTIN.** Needed to charge GST; confirm with your accountant.
+1. **Final pack prices.** Standard packs are seeded (section 4.1) and editable from the admin page; tune them once real cost per video is measured.
+2. **Real GSTIN.** A dummy (`29ABCDE1234F1Z5`) is used until then; live payments stay blocked until it is replaced. Confirm with your accountant.
 
 The detailed technical design of the orchestration (routing, context management, step tracking, supervision) is in [`ORCHESTRATION.md`](ORCHESTRATION.md).
