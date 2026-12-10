@@ -1,6 +1,6 @@
 # VV Pipeline (Research → Storyboard → Manim → Render → Critique → Iterate → Export)
 
-An automated educational video generation pipeline powered by **Gemini**. It transforms a topic string into a full Manim animation using a multi-agent workflow.
+An automated educational video generation pipeline powered by **Claude**. It transforms a topic string into a full Manim animation using a multi-agent workflow.
 
 ## Features
 
@@ -35,29 +35,38 @@ Create a virtual environment (recommended) and install Manim:
 # Windows
 python -m venv venv
 .\venv\Scripts\activate
-pip install manim google-genai
+pip install manim
 
 # Mac/Linux
 python3 -m venv venv
 source venv/bin/activate
-pip install manim google-genai
+pip install manim
 ```
 
 ### 2. Configure Environment
 
-Copy the example file and add your keys:
+Copy the example file into the web app (Next.js loads env files from `apps/web`):
 ```bash
-cp .env.example .env
+cp .env.example apps/web/.env
 ```
 
-Edit `.env`:
-```env
-GEMINI_API_KEY=your_api_key_here
-# Optional: Override defaults
-# GEMINI_MODEL=gemini-2.0-flash-exp
-# PYTHON=python 
+**Claude credentials** (one of):
+```bash
+ant auth login                 # browser sign-in, no key to manage
+# or set ANTHROPIC_API_KEY in apps/web/.env
 ```
-*Note: Ensure the `PYTHON` var in `.env` points to your virtualenv python if unrelated to your system path.*
+
+Optional settings in `apps/web/.env`:
+```env
+# VV_CLAUDE_MODEL_REPAIR=claude-opus-5-5  # per-phase model override (see .env.example)
+# GEMINI_API_KEY=...                 # optional: storyboard sketch images (Claude can't generate images)
+# DEEPGRAM_API_KEY=...               # voiceover
+# PYTHON=python                      # point at your virtualenv's python if needed
+```
+
+**Models:** every text/code phase runs on Claude, matched to the task: only the "main brain" (Manim code generation) uses the expensive **Claude Opus 5.5**; research, storyboard, repair, critique, iteration and refinement use **Claude Sonnet 5.5** (half the price); per-frame snippets use **Claude Haiku 5.5**. Override any phase with `VV_CLAUDE_MODEL_<PHASE>`.
+
+**Cost metering:** every Claude call and TTS request is logged with its token counts and cost to `runs/<runId>/usage.jsonl`. The run page shows the total in USD, INR and credits (3x cost), broken down by phase. Set `VV_USD_INR` to the current exchange rate. Claude reads images but not video, so the critique and refinement phases send still frames extracted from the render with FFmpeg.
 
 ## Running the App
 
@@ -84,13 +93,14 @@ Open [http://localhost:3000](http://localhost:3000).
 
 - `apps/web`: Next.js frontend.
 - `services/`: Core logic for each phase.
-  - `gemini/`: Research & CodeGen agents.
+  - `llm/claude.ts`: Shared Claude client (streaming, adaptive thinking, refusal fallback).
+  - `gemini/`: Research, CodeGen and refinement agents (folder name is historical; they call Claude).
   - `nanobanana/`: Storyboard agent.
   - `critique/`: Video analysis agent.
   - `iteration/`: Refinement & Repair agents.
   - `pipeline/`: Orchestratation logic (`export.ts`).
 - `python/`: Manim renderer entrypoint.
-- `runs/`: Output artifacts for every run.
+- `runs/`: Output artifacts for every run (git-ignored).
 
 ## Troubleshooting
 

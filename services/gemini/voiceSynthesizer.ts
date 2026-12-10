@@ -1,6 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import { GoogleGenAI } from "@google/genai";
 import { spawn } from "node:child_process";
+import { recordTtsUsage } from "../llm/usage.js";
 
 export interface VoiceoverOptions {
     apiKey?: string;
@@ -148,6 +149,7 @@ async function synthesizeVoiceoverDeepgram(text: string, outputPath: string, opt
 
     const buffer = Buffer.from(await resp.arrayBuffer());
     await writeFile(outputPath, buffer);
+    await recordTtsUsage({ provider: "deepgram", model, characters: text.length });
     console.log(`[VoiceSynthesizer] ✓ Deepgram voiceover saved.`);
     return outputPath;
 }

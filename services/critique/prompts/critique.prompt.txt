@@ -10,7 +10,7 @@ INPUT:
 - storyboard: a JSON array of frames (each has frameId, sceneTitle, visualElements, onScreenText, animationIntent, voiceoverScript, durationSeconds)
 - renderMetadata: extracted metadata (totalDuration, sceneDurations, frameCount) and logs
 - manimCode: the Python script text
-- renderedVideo: the actual animation MP4 file (attached)
+- renderedVideo: still frames sampled from the rendered animation (attached as images, each labelled with its frameId and timestamp)
 
 EVALUATION RUBRIC (analyze both CODE and VIDEO):
 1) timing:

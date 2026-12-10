@@ -1,18 +1,22 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { GoogleGenAI } from "@google/genai";
+import { generateText, type ClaudeImage } from "../llm/claude.js";
 import { normalizeToNoTex } from "../utils/manim.js";
+import { sampleFrames } from "../utils/videoFrames.js";
 
 export interface RefinementOptions {
-    apiKey?: string;
+    /** Claude model override; defaults to the task model in services/llm/claude.ts. */
     model?: string;
+    /** Stills sampled from the current render as visual context (default 8). */
+    frameCount?: number;
 }
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROMPT_PATH = path.join(__dirname, "prompts", "videoRefinement.prompt.txt");
 
+/** Phase 8: applies a user's natural-language edit request to the Manim script. */
 export async function runVideoRefinement(
     currentCode: string,
     userPrompt: string,
@@ -21,51 +25,37 @@ export async function runVideoRefinement(
     lastError?: string,
     options: RefinementOptions = {}
 ): Promise<string> {
-    const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
-    if (!apiKey) throw new Error("Missing GEMINI_API_KEY");
-
-    const model = options.model ?? process.env.GEMINI_MODEL ?? "gemini-3-pro-preview";
-    const ai = new GoogleGenAI({ apiKey });
-
     const template = await readFile(PROMPT_PATH, "utf-8");
     const errorContext = lastError
         ? `\nPREVIOUS ERROR (Please fix this in the modified code):\n\`\`\`\n${lastError}\n\`\`\`\n`
         : "";
 
+    // Function replacers so "$" sequences in code/prompts are inserted literally.
     const fullTextPrompt = template
-        .replace("{{currentCode}}", currentCode)
-        .replace("{{userPrompt}}", userPrompt)
-        .replace("{{storyboardJson}}", JSON.stringify(storyboard, null, 2))
-        .replace("{{lastError}}", errorContext);
+        .replace("{{currentCode}}", () => currentCode)
+        .replace("{{userPrompt}}", () => userPrompt)
+        .replace("{{storyboardJson}}", () => JSON.stringify(storyboard, null, 2))
+        .replace("{{lastError}}", () => errorContext);
 
-    console.log(`[VideoRefinement] Prompting AI for changes: "${userPrompt}"`);
+    console.log(`[VideoRefinement] Prompting Claude for changes: "${userPrompt}"`);
 
-    const contents: any[] = [{ text: fullTextPrompt }];
-
-    // If a video is provided, attach it as inlineData
+    // Claude takes images, not video: send still frames of the current render.
+    let images: ClaudeImage[] = [];
     if (videoPath) {
         try {
-            const videoBuffer = await readFile(videoPath);
-            const videoBase64 = videoBuffer.toString("base64");
-            contents.push({
-                inlineData: {
-                    mimeType: "video/mp4",
-                    data: videoBase64
-                }
-            });
-            console.log(`[VideoRefinement] Attached video for context: ${videoPath}`);
+            images = await sampleFrames(videoPath, options.frameCount ?? 8);
+            console.log(`[VideoRefinement] Attached ${images.length} frame(s) from ${videoPath}`);
         } catch (e) {
-            console.warn(`[VideoRefinement] Failed to read video file: ${videoPath}. Proceeding with text only.`);
+            console.warn(`[VideoRefinement] Could not sample frames from ${videoPath}; proceeding with text only.`, e);
         }
     }
 
-    const resp = await ai.models.generateContent({
-        model,
-        contents: [{ role: "user", parts: contents }]
+    let modelText = await generateText({
+        prompt: fullTextPrompt,
+        images,
+        model: options.model,
+        task: "refinement"
     });
-
-    const parts = resp.candidates?.[0]?.content?.parts ?? [];
-    let modelText = parts.map((p: any) => p.text).filter(Boolean).join("").trim();
 
     // Strip code fences if the model ignored the instructions
     if (modelText.startsWith("```")) {

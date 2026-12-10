@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
+import { generateText } from "../llm/claude.js";
 import { z } from "zod";
 import { TopicResearchOutputSchema, type TopicResearchOutput } from "../gemini/research.js";
 
@@ -59,17 +60,17 @@ export type StoryboardOutput = z.infer<typeof StoryboardOutputSchema>;
 
 export interface StoryboardOptions {
   /**
-   * Gemini API key to use.
-   * Defaults to process.env.GEMINI_API_KEY.
+   * Gemini API key, used ONLY for the optional sketch images (Claude cannot generate
+   * images). Defaults to process.env.GEMINI_API_KEY; when absent, images are skipped.
    */
-  apiKey?: string;
+  imageApiKey?: string;
   /**
-   * Text model used to generate the storyboard JSON.
-   * Defaults to process.env.GEMINI_MODEL.
+   * Claude model used to write the storyboard JSON.
+   * Claude model override; defaults to the task model in services/llm/claude.ts.
    */
   reasoningModel?: string;
   /**
-   * Image model used to generate per-frame images.
+   * Gemini image model used for the optional per-frame sketches.
    * Defaults to process.env.NANOBANANA_MODEL.
    */
   imageModel?: string;
@@ -252,11 +253,10 @@ function buildFrameImagePrompt(frame: StoryboardFrame): string {
   ].join("\n");
 }
 
-async function geminiGenerate(
+async function geminiGenerateImage(
   apiKey: string,
   model: string,
-  prompt: string,
-  signal?: AbortSignal
+  prompt: string
 ): Promise<GeminiGenerateContentResponse> {
   const ai = new GoogleGenAI({ apiKey });
   // The SDK response shape aligns with candidates/content/parts; we keep our minimal type.
@@ -264,14 +264,6 @@ async function geminiGenerate(
     model,
     contents: prompt
   })) as unknown as GeminiGenerateContentResponse;
-}
-
-function extractFirstText(resp: GeminiGenerateContentResponse): string | null {
-  const parts = resp.candidates?.[0]?.content?.parts ?? [];
-  for (const p of parts) {
-    if (p.text && p.text.trim()) return p.text;
-  }
-  return null;
 }
 
 function extractFirstImage(resp: GeminiGenerateContentResponse): { mimeType: string; dataB64: string } | null {
@@ -294,11 +286,13 @@ function extForMime(mimeType: string): string {
 }
 
 /**
- * Runs storyboard generation using Nano Banana (Gemini native image model) and returns a validated result.
+ * Runs storyboard generation: Claude writes the storyboard JSON; optional per-frame
+ * sketch images come from a Gemini image model ("Nano Banana") when GEMINI_API_KEY is set.
  *
  * Environment variables:
- * - GEMINI_API_KEY: required unless provided in options
- * - NANOBANANA_MODEL: optional override
+ * - ANTHROPIC_API_KEY (or an `ant auth login` profile): required
+ * - VV_CLAUDE_MODEL_STORYBOARD: optional model override (see services/llm/claude.ts)
+ * - GEMINI_API_KEY + NANOBANANA_MODEL: optional, enables sketch images
  */
 export async function runStoryboardEngine(
   rawResearchInput: unknown,
@@ -306,38 +300,24 @@ export async function runStoryboardEngine(
 ): Promise<StoryboardOutput> {
   const research = StoryboardInputSchema.parse(rawResearchInput);
 
-  const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("Missing GEMINI_API_KEY (or options.apiKey).");
-  }
-
-  // Respect the pipeline's model authority:
-  // - Storyboard JSON generation uses NANOBANANA_REASONING_MODEL (Gemini 3 reasoning)
-  // - Image generation uses NANOBANANA_MODEL (Gemini native image model)
-  const reasoningModel =
-    options.reasoningModel ??
-    process.env.NANOBANANA_REASONING_MODEL ??
-    process.env.GEMINI_MODEL ??
-    "gemini-3-pro-preview";
-
+  const imageApiKey = options.imageApiKey ?? process.env.GEMINI_API_KEY;
   const imageModel =
     options.imageModel ??
     process.env.NANOBANANA_MODEL ??
     process.env.NANOBANANA_IMAGE_MODEL ??
     "gemini-3-pro-image-preview";
 
-
   const promptTemplatePath = options.promptTemplatePath ?? defaultPromptPath();
 
   const template = await loadPromptTemplate(promptTemplatePath);
   const prompt = fillTemplate(template, research);
 
-  // 1. Generate Storyboard JSON (Reasoning)
-  const storyboardResp = await geminiGenerate(apiKey, reasoningModel, prompt, options.signal);
-  const storyboardText = extractFirstText(storyboardResp);
-  if (!storyboardText) {
-    throw new Error("Nano Banana (Gemini image model) response missing storyboard text.");
-  }
+  // 1. Generate Storyboard JSON (Claude)
+  const storyboardText = await generateText({
+    prompt,
+    model: options.reasoningModel,
+    task: "storyboard"
+  });
 
   const parsed = parseStrictJson(storyboardText);
   let storyboard = StoryboardOutputSchema.parse(parsed);
@@ -347,15 +327,18 @@ export async function runStoryboardEngine(
   assertObjectiveCoverage(research, storyboard);
   assertNoManimOrCode(storyboard);
 
-  // Option B: generate an image per frame and attach imagePath.
-  if (options.imageOutputDir) {
+  // Optional: generate a sketch image per frame and attach imagePath.
+  if (options.imageOutputDir && !imageApiKey) {
+    console.log("[Storyboard] GEMINI_API_KEY not set: skipping sketch images (storyboard text is unaffected).");
+  }
+  if (options.imageOutputDir && imageApiKey) {
     await ensureDir(options.imageOutputDir);
 
     const withImages: StoryboardFrame[] = [];
     for (const frame of storyboard) {
       const imagePrompt = buildFrameImagePrompt(frame);
       // 2. Generate Images (Visual)
-      const imgResp = await geminiGenerate(apiKey, imageModel, imagePrompt, options.signal);
+      const imgResp = await geminiGenerateImage(imageApiKey, imageModel, imagePrompt);
       const img = extractFirstImage(imgResp);
       if (!img) {
         const hint =

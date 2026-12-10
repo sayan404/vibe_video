@@ -12,7 +12,7 @@
  * - Array of { frameId, snippet } for complex scenes
  */
 
-import { GoogleGenAI } from "@google/genai";
+import { generateText, type ClaudeImage, type ImageMediaType } from "../llm/claude.js";
 import { z } from "zod";
 import { readFile, writeFile } from "node:fs/promises";
 import { StoryboardOutputSchema, type StoryboardOutput, type StoryboardFrame } from "../nanobanana/storyboard.js";
@@ -41,7 +41,7 @@ export const ComplexAnimationOutputSchema = z.array(AnimationSnippetSchema);
 export type ComplexAnimationOutput = z.infer<typeof ComplexAnimationOutputSchema>;
 
 export interface ComplexAnimationOptions {
-    apiKey?: string;
+    /** Claude model override; defaults to the task model in services/llm/claude.ts. */
     model?: string;
     outputPath?: string;
     signal?: AbortSignal;
@@ -49,15 +49,15 @@ export interface ComplexAnimationOptions {
 
 
 /**
- * Load an image file and convert to base64 for Gemini multimodal input
+ * Load an image file and convert to base64 for multimodal input
  */
-async function loadImageAsBase64(imagePath: string): Promise<{ data: string; mimeType: string } | null> {
+async function loadImageAsBase64(imagePath: string): Promise<{ data: string; mimeType: ImageMediaType } | null> {
     try {
         const buffer = await readFile(imagePath);
         const data = buffer.toString("base64");
 
         const ext = imagePath.toLowerCase().split(".").pop();
-        let mimeType = "image/png";
+        let mimeType: ImageMediaType = "image/png";
         if (ext === "jpg" || ext === "jpeg") mimeType = "image/jpeg";
         else if (ext === "webp") mimeType = "image/webp";
         else if (ext === "gif") mimeType = "image/gif";
@@ -106,14 +106,6 @@ export async function runComplexAnimationGenerator(
 ): Promise<ComplexAnimationOutput> {
     const storyboard = StoryboardOutputSchema.parse(rawStoryboard);
 
-    const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-        throw new Error("Missing GEMINI_API_KEY (or options.apiKey).");
-    }
-
-    const model = options.model ?? process.env.GEMINI_MODEL ?? "gemini-3-pro-preview";
-
-    const ai = new GoogleGenAI({ apiKey });
     const snippets: AnimationSnippet[] = [];
 
     // Step 2: Generate snippets for EVERY frame
@@ -121,29 +113,27 @@ export async function runComplexAnimationGenerator(
         console.log(`[ComplexAnimationGenerator] Generating snippet for Frame ${frame.frameId}...`);
 
         const textPrompt = buildSnippetPrompt(frame);
-        const contents: any[] = [{ text: textPrompt }];
+        const images: ClaudeImage[] = [];
 
         if (frame.imagePath) {
             const imageData = await loadImageAsBase64(frame.imagePath);
             if (imageData) {
-                contents.push({ text: `\n[REFERENCE IMAGE FOR FRAME ${frame.frameId}]\nObserve this layout and recreate it using Manim shapes:` });
-                contents.push({
-                    inlineData: {
-                        mimeType: imageData.mimeType,
-                        data: imageData.data
-                    }
+                images.push({
+                    mediaType: imageData.mimeType,
+                    data: imageData.data,
+                    label: `[REFERENCE IMAGE FOR FRAME ${frame.frameId}] Observe this layout and recreate it using Manim shapes:`
                 });
             }
         }
 
         try {
-            const resp = await ai.models.generateContent({
-                model,
-                contents: [{ role: "user", parts: contents }]
+            const modelText = await generateText({
+                prompt: textPrompt,
+                images,
+                model: options.model,
+                task: "snippet",
+                label: `snippet-frame-${frame.frameId}`
             });
-
-            const parts = resp.candidates?.[0]?.content?.parts ?? [];
-            const modelText = parts.map((p) => p.text).filter(Boolean).join("").trim();
 
             if (!modelText) {
                 console.warn(`[ComplexAnimationGenerator] Empty response for Frame ${frame.frameId}`);

@@ -1,0 +1,21 @@
+import { NextResponse } from "next/server";
+import { ZodError } from "zod";
+import { RunBusyError, RunNotFoundError } from "../../../../../services/pipeline/export";
+
+/** Maps pipeline errors to HTTP responses. Folders starting with "_" are not routes. */
+export function errorResponse(error: unknown, context: string): NextResponse {
+  if (error instanceof RunNotFoundError) {
+    return NextResponse.json({ error: error.message }, { status: 404 });
+  }
+  if (error instanceof RunBusyError) {
+    return NextResponse.json({ error: error.message }, { status: 409 });
+  }
+  if (error instanceof ZodError) {
+    return NextResponse.json({ error: "Invalid input", issues: error.issues }, { status: 400 });
+  }
+  console.error(`[API] ${context} failed:`, error);
+  return NextResponse.json(
+    { error: error instanceof Error ? error.message : "Internal Server Error" },
+    { status: 500 }
+  );
+}

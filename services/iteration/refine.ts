@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { GoogleGenAI } from "@google/genai";
+import { generateJson } from "../llm/claude.js";
 import { z } from "zod";
 import { createTwoFilesPatch } from "diff";
 import { VideoCritiqueOutputSchema, type VideoCritiqueOutput } from "../critique/critique.js";
@@ -29,8 +29,7 @@ export const IterationOutputSchema = z
 export type IterationOutput = z.infer<typeof IterationOutputSchema>;
 
 export interface IterationOptions {
-  apiKey?: string; // defaults to process.env.GEMINI_API_KEY
-  model?: string; // defaults to "gemini-2.0-flash" (or process.env.GEMINI_MODEL)
+  model?: string; // Claude model override; defaults to the task model in services/llm/claude.ts.
   promptTemplatePath?: string; // defaults to the prompt file next to this module
   /**
    * If provided, safety-validated code will be written here.
@@ -73,220 +72,6 @@ function fillTemplate(template: string, input: IterationInput): string {
     .replaceAll("{{critiqueJson}}", JSON.stringify(input.critique, null, 2))
     .replaceAll("{{storyboardDescription}}", frameDescriptions)
     .replaceAll("{{compilationError}}", input.compilationError ? `\nCRITICAL FIX: The previous code failed to compile with this error:\n${input.compilationError}\n\nYou MUST fix this error while also addressing the critique.` : "");
-}
-
-function stripCodeFences(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed.startsWith("```")) return trimmed;
-  return trimmed.replace(/^```[a-zA-Z0-9_-]*\s*/m, "").replace(/```$/m, "").trim();
-}
-
-function extractFirstJsonLikeSubstring(text: string): string | null {
-  // Finds the first balanced {...} or [...] block, respecting quoted strings.
-  const s = text;
-  let start = -1;
-  let open = "";
-  let close = "";
-
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (ch === "{" || ch === "[") {
-      start = i;
-      open = ch;
-      close = ch === "{" ? "}" : "]";
-      break;
-    }
-  }
-  if (start < 0) return null;
-
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-
-  for (let i = start; i < s.length; i++) {
-    const ch = s[i]!;
-
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (ch === "\\") {
-        escaped = true;
-        continue;
-      }
-      if (ch === "\"") {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (ch === "\"") {
-      inString = true;
-      continue;
-    }
-
-    if (ch === open) depth++;
-    if (ch === close) {
-      depth--;
-      if (depth === 0) {
-        return s.slice(start, i + 1);
-      }
-    }
-  }
-
-  return null;
-}
-
-function repairCommonJsonIssues(jsonLike: string): string {
-  let s = jsonLike;
-  // 1) Remove trailing commas (valid in JS, invalid in JSON)
-  s = s.replace(/,\s*([}\]])/g, "$1");
-  // 2) Quote unquoted object keys (best-effort; safe only when keys are simple identifiers)
-  //    NOTE: We intentionally do NOT try to rewrite string quotes or multiline strings.
-  s = s.replace(/([{\[,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:/g, '$1"$2":');
-  return s;
-}
-
-function fallbackExtractIterationOutput(text: string): unknown | null {
-  // Deterministic extraction when the model violates "STRICT JSON only".
-  // Strategy:
-  // - If the model returns "almost JSON" with an invalid/unterminated updatedCode string,
-  //   extract updatedCode via marker scanning (without JSON.parse).
-  // - updatedCode: prefer a ```python``` fenced block; else a generic ```...``` block.
-  // - changeLog: prefer a JSON array after "changeLog"; else bullet lines.
-  const raw = text;
-
-  function isEscapedAt(s: string, quoteIdx: number): boolean {
-    // Returns true if s[quoteIdx] is escaped by an odd number of backslashes.
-    let backslashes = 0;
-    for (let i = quoteIdx - 1; i >= 0 && s[i] === "\\"; i--) backslashes++;
-    return backslashes % 2 === 1;
-  }
-
-  function lastUnescapedQuoteIndex(s: string): number {
-    for (let i = s.length - 1; i >= 0; i--) {
-      if (s[i] === "\"" && !isEscapedAt(s, i)) return i;
-    }
-    return -1;
-  }
-
-  // 0) Quasi-JSON marker extraction for updatedCode
-  const updatedKey = /"updatedCode"\s*:\s*"/.exec(raw);
-  if (updatedKey?.index != null) {
-    const start = updatedKey.index + updatedKey[0].length;
-    const changeLogMarker = /"changeLog"\s*:\s*/.exec(raw.slice(start));
-    const end = changeLogMarker?.index != null ? start + changeLogMarker.index : raw.length;
-    const upto = raw.slice(start, end);
-
-    // We intentionally do NOT trust JSON string termination here because unescaped quotes
-    // inside Python (e.g. Text("Air")) can corrupt the JSON. Instead, take the whole span
-    // and strip only an obvious trailing terminator if present.
-    const updatedRaw = upto.replace(/"\s*,?\s*$/m, "").trimEnd();
-
-    if (updatedRaw.length > 0) {
-      // If it looks like JSON-escaped newlines, decode minimal escapes.
-      const updatedCode = updatedRaw.includes("\\n")
-        ? updatedRaw
-          .replaceAll("\\\\n", "\n")
-          .replaceAll("\\\\t", "\t")
-          .replaceAll("\\\\r", "\r")
-          .replaceAll('\\\\\"', '"')
-          .replaceAll("\\\\", "\\")
-          .trim()
-        : updatedRaw.trim();
-
-      const tail = changeLogMarker?.index != null ? raw.slice(end) : "";
-      if (tail) {
-        // Try JSON array for changeLog inside the tail
-        const arr = extractFirstJsonLikeSubstring(tail);
-        if (arr && arr.trim().startsWith("[")) {
-          try {
-            const parsed = JSON.parse(repairCommonJsonIssues(arr));
-            if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
-              return { updatedCode, changeLog: parsed };
-            }
-          } catch {
-            // fall through
-          }
-        }
-
-        // Bullet list fallback
-        const lines = tail.split(/\r?\n/);
-        const bullets: string[] = [];
-        for (const l of lines) {
-          const m = /^\s*[-*]\s+(.+?)\s*$/.exec(l);
-          if (m?.[1]) bullets.push(m[1]);
-        }
-        const changeLog = bullets.length > 0 ? bullets : ["Refined code based on critique."];
-        return { updatedCode, changeLog };
-      }
-
-      // changeLog missing/truncated: still return updatedCode so downstream safety checks can run.
-      return { updatedCode, changeLog: ["Refined code based on critique."] };
-    }
-  }
-
-  const fenceRe = /```(?:python|py)?\s*([\s\S]*?)```/i;
-  const fence = fenceRe.exec(raw);
-  const updatedCode = fence?.[1]?.trim();
-  if (!updatedCode) return null;
-
-  // Try JSON array for changeLog
-  const idx = raw.toLowerCase().indexOf("changelog");
-  if (idx >= 0) {
-    const tail = raw.slice(idx);
-    const arr = extractFirstJsonLikeSubstring(tail);
-    if (arr && arr.trim().startsWith("[")) {
-      try {
-        const parsed = JSON.parse(repairCommonJsonIssues(arr));
-        if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
-          return { updatedCode, changeLog: parsed };
-        }
-      } catch {
-        // fall through to bullets
-      }
-    }
-  }
-
-  // Bullet list fallback
-  const lines = raw.split(/\r?\n/);
-  const bullets: string[] = [];
-  for (const l of lines) {
-    const m = /^\s*[-*]\s+(.+?)\s*$/.exec(l);
-    if (m?.[1]) bullets.push(m[1]);
-  }
-  const changeLog = bullets.length > 0 ? bullets : ["Refined code based on critique."];
-  return { updatedCode, changeLog };
-}
-
-function parseStrictJson(text: string): unknown {
-  const cleaned = stripCodeFences(text);
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    // Try extracting the first JSON-ish block and repairing common issues.
-    const candidate = extractFirstJsonLikeSubstring(cleaned);
-    if (candidate) {
-      try {
-        return JSON.parse(candidate);
-      } catch {
-        try {
-          return JSON.parse(repairCommonJsonIssues(candidate));
-        } catch {
-          // fall through
-        }
-      }
-    }
-
-    const fallback = fallbackExtractIterationOutput(cleaned);
-    if (fallback) return fallback;
-
-    // Re-throw original parse error (with minimal context)
-    throw new SyntaxError(
-      `Iteration output was not valid JSON and could not be recovered. First 400 chars:\n${cleaned.slice(0, 400)}`
-    );
-  }
 }
 
 function splitIntoFrameBlocks(code: string): Array<{ frameId: number; headerLine: string; block: string }> {
@@ -609,7 +394,7 @@ export function generateUnifiedDiff(originalCode: string, updatedCode: string): 
 }
 
 /**
- * Phase 6: Iteration Engine (Gemini 3)
+ * Phase 6: Iteration Engine (Claude)
  *
  * Produces updated code + changeLog, and performs safety validation before optional overwrite.
  */
@@ -619,26 +404,10 @@ export async function runIterationEngine(
 ): Promise<IterationOutput & { diff?: string }> {
   const input = IterationInputSchema.parse(rawInput);
 
-  const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("Missing GEMINI_API_KEY (or options.apiKey).");
-
-  const model = options.model ?? process.env.GEMINI_MODEL ?? "gemini-3-pro-preview";
   const promptTemplatePath = options.promptTemplatePath ?? defaultPromptPath();
 
   const template = await loadPromptTemplate(promptTemplatePath);
   const prompt = fillTemplate(template, input);
-
-  const ai = new GoogleGenAI({ apiKey });
-
-  const responseJsonSchema = {
-    type: "object",
-    additionalProperties: false,
-    required: ["updatedCode", "changeLog"],
-    properties: {
-      updatedCode: { type: "string" },
-      changeLog: { type: "array", items: { type: "string" }, minItems: 1 }
-    }
-  } as const;
 
   const maxRetries = options.maxRetries ?? 3;
   let currentPrompt = prompt;
@@ -649,26 +418,15 @@ export async function runIterationEngine(
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     console.log(`[IterationEngine] Attempt ${attempt}/${maxRetries}...`);
     try {
-      const resp = await ai.models.generateContent({
-        model,
-        contents: currentPrompt,
-        config: {
-          temperature: 0.1,
-          maxOutputTokens: 16384,
-          responseMimeType: "application/json",
-          responseJsonSchema
-        }
+      // Structured output: Claude returns JSON matching IterationOutputSchema.
+      const out = await generateJson({
+        prompt: currentPrompt,
+        schema: IterationOutputSchema,
+        model: options.model,
+        task: "iteration",
+        label: `iteration-${attempt}`
       });
-
-      const parts = resp.candidates?.[0]?.content?.parts ?? [];
-      const modelText = parts.map((p) => p.text).filter(Boolean).join("").trim();
-      if (!modelText) throw new Error("Gemini response missing text content.");
-
-      // Log a snippet for observability
-      console.log(`[IterationEngine] Received response (${modelText.length} chars). Snippet: ${modelText.slice(0, 100).replace(/\n/g, "\\n")}...`);
-
-      const parsed = parseStrictJson(modelText);
-      const out = IterationOutputSchema.parse(parsed);
+      console.log(`[IterationEngine] Received ${out.updatedCode.length} chars of code, ${out.changeLog.length} change(s).`);
 
       const normalizedUpdatedCode = normalizeToNoTex(
         normalizeWaitLinesToOriginalByFrame(

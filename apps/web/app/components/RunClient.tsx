@@ -83,6 +83,11 @@ export const COLORS = {
   textSecondary: "#a1a1a1",
 };
 
+async function apiErrorMessage(res: Response): Promise<string> {
+  const json = await res.json().catch(() => null);
+  return json?.error ?? `Request failed (HTTP ${res.status})`;
+}
+
 // --- COMPONENTS ---
 
 export function CreateProjectForm() {
@@ -104,7 +109,7 @@ export function CreateProjectForm() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(form),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await apiErrorMessage(res));
       const { run } = await res.json() as { run: RunState };
       
       // Trigger background generation
@@ -331,22 +336,84 @@ export function ActiveProjectsList() {
   );
 }
 
+type UsageTotals = { calls: number; usd: number; inputTokens: number; outputTokens: number; cacheReadTokens: number };
+type RunUsage = UsageTotals & {
+  inr: number;
+  credits: number;
+  markup: number;
+  cacheHitRate: number;
+  byPhase: Record<string, UsageTotals>;
+};
+
+/** AI cost of the run so far, from usage.jsonl (Claude + TTS). Used to size credit prices. */
+function UsagePanel({ usage }: { usage: RunUsage }) {
+  if (usage.calls === 0) return null;
+  const phases = Object.entries(usage.byPhase).sort((a, b) => b[1].usd - a[1].usd);
+  return (
+    <details style={{ marginTop: 16, padding: "12px 20px", backgroundColor: "#111", border: "1px solid #333", borderRadius: 12 }}>
+      <summary style={{ cursor: "pointer", fontSize: 13, color: "#fff", fontWeight: 500 }}>
+        AI cost so far: ${usage.usd.toFixed(3)} · ₹{usage.inr.toFixed(2)} · {usage.credits} credits at {usage.markup}x ·{" "}
+        {usage.calls} calls · cache {Math.round(usage.cacheHitRate * 100)}%
+      </summary>
+      <table style={{ width: "100%", marginTop: 12, fontSize: 12, color: COLORS.textSecondary, borderCollapse: "collapse" }}>
+        <thead>
+          <tr style={{ textAlign: "left" }}>
+            <th>Phase</th><th>Calls</th><th>Input tok</th><th>Cached tok</th><th>Output tok</th><th>USD</th>
+          </tr>
+        </thead>
+        <tbody>
+          {phases.map(([phase, t]) => (
+            <tr key={phase}>
+              <td>{phase}</td><td>{t.calls}</td><td>{t.inputTokens}</td><td>{t.cacheReadTokens}</td>
+              <td>{t.outputTokens}</td><td>${t.usd.toFixed(4)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </details>
+  );
+}
+
 export function ProjectProgressTracking({ runId, isDev = false }: { runId: string, isDev?: boolean }) {
   const [run, setRun] = useState<RunState | null>(null);
+  const [usage, setUsage] = useState<RunUsage | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const fetchState = async () => {
+  const fetchState = async (): Promise<RunState | null> => {
     try {
-      const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
-      const json = await res.json();
-      setRun(json.run || json); // API structure might vary
-    } catch (e) { console.error(e); }
+      const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`, { cache: "no-store" });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.run) {
+        setLoadError(json.error ?? `Failed to load project (HTTP ${res.status})`);
+        return null;
+      }
+      setLoadError(null);
+      setRun(json.run);
+      setUsage(json.usage ?? null);
+      return json.run as RunState;
+    } catch (e) {
+      console.error(e);
+      return null;
+    }
   };
 
+  // Poll quickly while the pipeline is working, slowly otherwise.
   useEffect(() => {
-    fetchState();
-    const timer = setInterval(fetchState, 60000); // Poll every 1 minute
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      const state = await fetchState();
+      if (cancelled) return;
+      const phases = state ? Object.values(state.phases) : [];
+      const busy =
+        phases.some(p => p.status === "running") ||
+        // Freshly created run: the pipeline may not have marked a phase as running yet.
+        (phases.length > 0 && phases.every(p => p.status === "pending"));
+      timer = setTimeout(tick, busy ? 4000 : 30000);
+    };
+    tick();
+    return () => { cancelled = true; clearTimeout(timer); };
   }, [runId]);
 
   const progress = useMemo(() => {
@@ -357,12 +424,25 @@ export function ProjectProgressTracking({ runId, isDev = false }: { runId: strin
 
   async function runPhase(phase: ExportPhaseId) {
     setLoading(true);
-    await fetch(`/api/runs/${encodeURIComponent(runId)}/phase/${encodeURIComponent(phase)}`, { method: "POST" });
-    await fetchState();
-    setLoading(false);
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/phase/${encodeURIComponent(phase)}`, { method: "POST" });
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        alert(json.error ?? `Phase failed (HTTP ${res.status})`);
+      }
+    } finally {
+      await fetchState();
+      setLoading(false);
+    }
   }
 
-  if (!run) return <div style={{ color: COLORS.textSecondary }}>Connecting to pipeline...</div>;
+  if (!run) {
+    return (
+      <div style={{ color: loadError ? COLORS.error : COLORS.textSecondary }}>
+        {loadError ?? "Connecting to pipeline..."}
+      </div>
+    );
+  }
 
   const isAnyPhaseRunning = Object.values(run.phases).some(p => p.status === "running");
 
@@ -392,6 +472,8 @@ export function ProjectProgressTracking({ runId, isDev = false }: { runId: strin
             <span style={{ fontSize: 13, color: "#fff", fontWeight: 500 }}>System Status: Processing in background (Next update in 1m)</span>
           </div>
         )}
+
+        {usage && <UsagePanel usage={usage} />}
 
         {/* Progress Bar */}
         <div style={{ height: 8, backgroundColor: "#1a1a1a", borderRadius: 4, marginTop: 24, overflow: "hidden" }}>
@@ -484,11 +566,17 @@ export function VideoEditor({ runId }: { runId: string }) {
   const [refining, setRefining] = useState(false);
   const [videoKey, setVideoKey] = useState(0); // For video refresh
   const [storyboard, setStoryboard] = useState<StoryboardFrame[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const fetchState = async () => {
-    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
-    const json = await res.json();
-    const runData = json.run || json;
+    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`, { cache: "no-store" });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.run) {
+      setLoadError(json.error ?? `Failed to load project (HTTP ${res.status})`);
+      return;
+    }
+    setLoadError(null);
+    const runData: RunState = json.run;
     setRun(runData);
 
     // If storyboard exists, fetch it
@@ -518,7 +606,7 @@ export function VideoEditor({ runId }: { runId: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: refinePrompt })
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await apiErrorMessage(res));
       await fetchState();
       setVideoKey(v => v + 1); // Force video reload
       setRefinePrompt("");
@@ -529,7 +617,13 @@ export function VideoEditor({ runId }: { runId: string }) {
     }
   }
 
-  if (!run) return <div style={{ color: COLORS.textSecondary }}>Loading Editor...</div>;
+  if (!run) {
+    return (
+      <div style={{ color: loadError ? COLORS.error : COLORS.textSecondary }}>
+        {loadError ?? "Loading Editor..."}
+      </div>
+    );
+  }
 
   const isProcessing = refining || Object.values(run.phases).some(p => p.status === "running");
 

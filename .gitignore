@@ -29,11 +29,13 @@ venv/
 .venv/
 pip-log.txt
 pip-delete-this-directory.txt
-runs/
-# # Manim / Project Output
-# runs/*__pycache__
-# media/
-# storyboard_images/
+
+# Pipeline output (anchored to the repo root so apps/web/app/api/runs/ is NOT ignored)
+/runs/
+# Manim cache created when manim runs from the repo root
+/media/
+# TypeScript incremental build info
+*.tsbuildinfo
 partial_movie_files/
 texts/
 # *.mp4

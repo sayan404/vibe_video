@@ -1,13 +1,13 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { GoogleGenAI } from "@google/genai";
+import { generateText } from "../llm/claude.js";
 import { z } from "zod";
 import { StoryboardOutputSchema, type StoryboardOutput } from "../nanobanana/storyboard.js";
 import { normalizeToNoTex } from "../utils/manim.js";
 
 /**
- * Phase 3: Manim Code Generator (Gemini 3)
+ * Phase 3: Manim Code Generator (Claude)
  *
  * Input:
  * - Storyboard JSON array from Phase 2 (validated)
@@ -28,13 +28,7 @@ export type ManimGeneratorOutput = z.infer<typeof ManimGeneratorOutputSchema>;
 
 export interface ManimGeneratorOptions {
   /**
-   * Defaults to process.env.GEMINI_API_KEY.
-   */
-  apiKey?: string;
-  /**
-   * Defaults to "gemini-2.0-flash" for local testing.
-   * Set GEMINI_MODEL="gemini-3-pro-preview" when you have Gemini 3 quota enabled.
-   * Override via process.env.GEMINI_MODEL if desired.
+   * Claude model override; defaults to the task model in services/llm/claude.ts.
    */
   model?: string;
   /**
@@ -183,7 +177,7 @@ async function ensureParentDir(path: string): Promise<void> {
 }
 
 /**
- * Generate a Manim script with Gemini 3 from a storyboard, validate the mapping constraints,
+ * Generate a Manim script with Claude from a storyboard, validate the mapping constraints,
  * and save it to python/manim_renderer/.
  * 
  * Assembly Phase: Takes pre-generated frame snippets and assembles them into a final Scene.
@@ -194,12 +188,6 @@ export async function runManimCodeGenerator(
 ): Promise<{ pythonScript: string; savedTo: string }> {
   const storyboard = ManimGeneratorInputSchema.parse(rawStoryboard);
 
-  const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("Missing GEMINI_API_KEY (or options.apiKey).");
-  }
-
-  const model = options.model ?? process.env.GEMINI_MODEL ?? "gemini-3-pro-preview";
   const promptTemplatePath = options.promptTemplatePath ?? defaultPromptPath();
   const outputPath =
     options.outputPath ?? "python/manim_renderer/storyboard_scene.py";
@@ -208,28 +196,24 @@ export async function runManimCodeGenerator(
   const template = await loadPromptTemplate(promptTemplatePath);
   const textPrompt = fillTemplate(template, storyboard, options.snippetsContext);
 
-  const ai = new GoogleGenAI({ apiKey });
-
   let lastErrors: string[] = [];
   let script: string | null = null;
 
-  // Retry loop with validation feedback
-  let currentTextPrompt = textPrompt;
+  // Retry loop with validation feedback. The large context (textPrompt) is sent as a
+  // cached prefix so a retry pays only the cache-read price for it; the per-attempt
+  // validation feedback follows as a separate block.
+  let feedback = "";
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     console.log(`[ManimGenerator] Assembly Attempt ${attempt}/${maxRetries}...`);
 
-    const resp = await ai.models.generateContent({
-      model,
-      contents: currentTextPrompt
+    const modelText = await generateText({
+      cachedPrefix: textPrompt,
+      prompt: feedback,
+      model: options.model,
+      task: "codegen",
+      label: `manim-codegen-${attempt}`
     });
-
-    const parts = resp.candidates?.[0]?.content?.parts ?? [];
-    const modelText = parts.map((p) => p.text).filter(Boolean).join("").trim();
-    if (!modelText) {
-      console.warn(`[ManimGenerator] Attempt ${attempt}: Empty response from Gemini`);
-      continue;
-    }
 
     const cleanedModelText = normalizeToNoTex(stripCodeFences(modelText));
     script = ManimGeneratorOutputSchema.parse(cleanedModelText);
@@ -258,10 +242,7 @@ export async function runManimCodeGenerator(
 
     if (attempt < maxRetries) {
       // Provide feedback for next attempt
-      const feedback = buildValidationFeedback(errors);
-      // Re-fill template with feedback appended to system prompt or as a new user message
-      // Simple approach: Append feedback to the prompt string
-      currentTextPrompt = fillTemplate(template, storyboard, options.snippetsContext) + "\n\n" + feedback;
+      feedback = buildValidationFeedback(errors);
     }
   }
 

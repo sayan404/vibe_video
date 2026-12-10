@@ -101,6 +101,27 @@ async function ensureDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true });
 }
 
+/**
+ * The rendered script is AI-generated (and can be steered by user prompts), so it
+ * must never see our credentials. Strip anything that looks like a secret from the
+ * environment handed to the Python/Manim process.
+ *
+ * NOTE: this is defence-in-depth, not a sandbox. Production rendering should run in
+ * an isolated container with no network access.
+ */
+const SECRET_ENV_PATTERN = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION|DATABASE_URL|DSN)/i;
+
+export function buildRenderEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (v === undefined) continue;
+    if (SECRET_ENV_PATTERN.test(k)) continue;
+    env[k] = v;
+  }
+  env.PYTHONUTF8 = "1";
+  return env as NodeJS.ProcessEnv;
+}
+
 async function runOnce(
   pythonBin: string,
   args: string[],
@@ -109,7 +130,7 @@ async function runOnce(
   return await new Promise((resolve) => {
     const child = spawn(pythonBin, args, {
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, PYTHONUTF8: "1" }
+      env: buildRenderEnv()
     });
 
     let stdout = "";

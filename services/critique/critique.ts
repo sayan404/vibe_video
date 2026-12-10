@@ -1,8 +1,8 @@
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { GoogleGenAI } from "@google/genai";
-import { GoogleAIFileManager } from "@google/generative-ai/server";
+import { generateText } from "../llm/claude.js";
+import { framesAt } from "../utils/videoFrames.js";
 import { z } from "zod";
 import {
   StoryboardOutputSchema,
@@ -11,7 +11,7 @@ import {
 import { RenderMetadataSchema, type RenderMetadata } from "../pipeline/render.js";
 
 /**
- * Phase 5: Video Critique Engine (Gemini 3)
+ * Phase 5: Video Critique Engine (Claude, reviewing still frames of the render)
  *
  * Input:
  * - storyboard (Phase 2 output): validated
@@ -63,8 +63,8 @@ export const VideoCritiqueOutputSchema = z
 export type VideoCritiqueOutput = z.infer<typeof VideoCritiqueOutputSchema>;
 
 export interface VideoCritiqueOptions {
-  apiKey?: string; // defaults to process.env.GEMINI_API_KEY
-  model?: string; // defaults to "gemini-2.0-flash" (or process.env.GEMINI_MODEL)
+  model?: string; // Claude model override; defaults to the task model in services/llm/claude.ts.
+  framesPerScene?: number; // stills sampled per storyboard frame (default 2)
   promptTemplatePath?: string; // defaults to the prompt file next to this module
   debugPath?: string; // Optional path to log the generated prompt for debugging
   signal?: AbortSignal;
@@ -121,11 +121,31 @@ function assertIssueFrameIdsExist(
 }
 
 /**
- * Runs video critique using Gemini 3 and returns a validated result.
+ * Sample points inside each storyboard frame's time window (from render metadata), so
+ * every issue Claude reports can be tied back to a frameId.
+ */
+function scenePoints(meta: RenderMetadata, perScene: number): Array<{ seconds: number; label: string }> {
+  const fractions = perScene <= 1 ? [0.5] : Array.from({ length: perScene }, (_, i) => 0.3 + (0.55 * i) / (perScene - 1));
+  const points: Array<{ seconds: number; label: string }> = [];
+  let t = 0;
+  for (const scene of meta.sceneDurations) {
+    for (const f of fractions) {
+      const seconds = t + scene.durationSeconds * f;
+      points.push({
+        seconds,
+        label: `[Frame ${scene.frameId} "${scene.sceneTitle}" at ${seconds.toFixed(1)}s]`
+      });
+    }
+    t += scene.durationSeconds;
+  }
+  return points;
+}
+
+/**
+ * Runs video critique with Claude and returns a validated result.
  *
- * Environment variables:
- * - GEMINI_API_KEY: required unless provided in options
- * - GEMINI_MODEL: optional override (defaults to "gemini-3")
+ * Claude does not take video input, so the rendered MP4 is sampled into labelled
+ * still frames (ffmpeg) that are sent alongside the storyboard, metadata and code.
  */
 export async function runVideoCritique(
   rawInput: unknown,
@@ -133,64 +153,31 @@ export async function runVideoCritique(
 ): Promise<VideoCritiqueOutput> {
   const input = VideoCritiqueInputSchema.parse(rawInput);
 
-  const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("Missing GEMINI_API_KEY (or options.apiKey).");
-
-  const model = options.model ?? process.env.GEMINI_MODEL ?? "gemini-3-pro-preview";
   const promptTemplatePath = options.promptTemplatePath ?? defaultPromptPath();
-
   const template = await loadPromptTemplate(promptTemplatePath);
-  const prompt = fillTemplate(template, input);
+  const prompt =
+    fillTemplate(template, input) +
+    "\n\nNOTE: The rendered video is provided as still frames sampled from each storyboard frame's time window. " +
+    "Each image is labelled with its frameId and timestamp.";
 
   if (options.debugPath) {
     const debugContent = `--- TEMPLATE ---\n${template}\n\n--- FINAL PROMPT ---\n${prompt}`;
     await writeFile(options.debugPath, debugContent, "utf-8");
   }
 
-  const ai = new GoogleGenAI({ apiKey });
-  const fileManager = new GoogleAIFileManager(apiKey);
+  console.log(`[VideoCritique] Sampling frames from: ${input.videoPath}`);
+  const images = await framesAt(input.videoPath, scenePoints(input.renderMetadata, options.framesPerScene ?? 2));
+  console.log(`[VideoCritique] Sending ${images.length} frame(s) for analysis.`);
 
-  console.log(`[VideoCritique] Uploading video: ${input.videoPath}`);
-  const uploadResult = await fileManager.uploadFile(input.videoPath, {
-    mimeType: "video/mp4",
-    displayName: "Rendered Animation"
+  const modelText = await generateText({
+    prompt,
+    images,
+    model: options.model,
+    task: "critique"
   });
-
-  // Wait for file to be ready (minimal wait, Gemini 3 usually fast)
-  let file = await fileManager.getFile(uploadResult.file.name);
-  while (file.state === "PROCESSING") {
-    process.stdout.write(".");
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    file = await fileManager.getFile(uploadResult.file.name);
-  }
-  if (file.state === "FAILED") throw new Error("Video processing failed.");
-  console.log("\n[VideoCritique] Video ready for analysis.");
-
-  const resp = await ai.models.generateContent({
-    model,
-    contents: [
-      {
-        role: "user",
-        parts: [
-          { text: prompt },
-          {
-            fileData: {
-              mimeType: file.mimeType,
-              fileUri: file.uri
-            }
-          }
-        ]
-      }
-    ]
-  });
-
-  const parts = resp.candidates?.[0]?.content?.parts ?? [];
-  const modelText = parts.map((p) => p.text).filter(Boolean).join("").trim();
-  if (!modelText) throw new Error("Gemini response missing text content.");
 
   const parsed = parseStrictJson(modelText);
   const output = VideoCritiqueOutputSchema.parse(parsed);
   assertIssueFrameIdsExist(input.storyboard, output);
   return output;
 }
-

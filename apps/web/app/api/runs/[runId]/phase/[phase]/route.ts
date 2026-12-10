@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { runPhase } from "../../../../../../../../services/pipeline/export";
+import { isExportPhaseId, runPhase } from "../../../../../../../../services/pipeline/export";
+import { errorResponse } from "../../../../_lib/errors";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -8,8 +9,14 @@ export async function POST(
   _req: Request,
   { params }: { params: Promise<{ runId: string; phase: string }> }
 ) {
-  const { runId, phase } = await params;
-  const run = await runPhase(runId, phase as any);
-  return NextResponse.json({ run });
+  try {
+    const { runId, phase } = await params;
+    if (!isExportPhaseId(phase)) {
+      return NextResponse.json({ error: `Unknown phase: ${phase}` }, { status: 400 });
+    }
+    const run = await runPhase(runId, phase);
+    return NextResponse.json({ run });
+  } catch (error) {
+    return errorResponse(error, "Run phase");
+  }
 }
-

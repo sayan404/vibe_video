@@ -1,11 +1,11 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { GoogleGenAI } from "@google/genai";
+import { generateText } from "../llm/claude.js";
 import { z } from "zod";
 
 /**
- * Phase 1: Topic Research Engine (Gemini 3)
+ * Phase 1: Topic Research Engine (Claude)
  *
  * Contract:
  * - Input and output are strictly validated at runtime using Zod.
@@ -47,13 +47,7 @@ export type TopicResearchOutput = z.infer<typeof TopicResearchOutputSchema>;
 
 export interface TopicResearchOptions {
   /**
-   * Defaults to process.env.GEMINI_API_KEY.
-   */
-  apiKey?: string;
-  /**
-   * Defaults to "gemini-2.0-flash" for local testing.
-   * Set GEMINI_MODEL="gemini-3-pro-preview" when you have Gemini 3 quota enabled.
-   * Override via process.env.GEMINI_MODEL if desired.
+   * Claude model override; defaults to the task model in services/llm/claude.ts.
    */
   model?: string;
   /**
@@ -97,11 +91,11 @@ function defaultPromptPath(): string {
 }
 
 /**
- * Runs topic research using Gemini 3 and returns a validated result.
+ * Runs topic research with Claude and returns a validated result.
  *
  * Environment variables:
- * - GEMINI_API_KEY: required unless provided in options
- * - GEMINI_MODEL: optional override (defaults to "gemini-3")
+ * - ANTHROPIC_API_KEY (or an `ant auth login` profile)
+ * - VV_CLAUDE_MODEL_RESEARCH: optional model override (see services/llm/claude.ts)
  */
 export async function runTopicResearch(
   rawInput: unknown,
@@ -109,26 +103,15 @@ export async function runTopicResearch(
 ): Promise<TopicResearchOutput> {
   const input = TopicResearchInputSchema.parse(rawInput);
 
-  const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("Missing GEMINI_API_KEY (or options.apiKey).");
-  }
-
-  const model = options.model ?? process.env.GEMINI_MODEL ?? "gemini-3-pro-preview";
   const promptTemplatePath = options.promptTemplatePath ?? defaultPromptPath();
-
   const template = await loadPromptTemplate(promptTemplatePath);
   const prompt = fillTemplate(template, input);
 
-  const ai = new GoogleGenAI({ apiKey, httpOptions: { apiVersion: "v1beta" } });
-  const resp = await ai.models.generateContent({
-    model,
-    contents: prompt
+  const modelText = await generateText({
+    prompt,
+    model: options.model,
+    task: "research"
   });
-
-  const parts = resp.candidates?.[0]?.content?.parts ?? [];
-  const modelText = parts.map((p) => p.text).filter(Boolean).join("").trim();
-  if (!modelText) throw new Error("Gemini response missing text content.");
 
   const parsed = parseStrictJson(modelText);
   return TopicResearchOutputSchema.parse(parsed);
