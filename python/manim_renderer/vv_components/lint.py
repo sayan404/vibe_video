@@ -16,6 +16,9 @@ ALLOWED_IMPORTS = {"manim", "vv_components", "math", "numpy", "typing", "itertoo
 BANNED_CALLS = {"open", "exec", "eval", "compile", "__import__", "input", "breakpoint", "globals", "locals", "vars"}
 POSITIONING_METHODS = {"move_to", "next_to", "shift", "align_to", "put_start_and_end_on"}
 FRAME_MARKER = re.compile(r"^\s*#\s*Frame\s+(\d+)\s*:?\s*(.*)$", re.M)
+LATEX_CLASSES = {"MathTex", "Tex", "SingleStringMathTex"}
+# Devanagari (Hindi) and Bengali: LaTeX in the render image cannot typeset them.
+INDIC_TEXT = re.compile(r"[ऀ-৿]")
 
 
 def _known_names(tree: ast.AST) -> set[str]:
@@ -124,6 +127,13 @@ def lint_script(source: str, scene_name: str = "StoryboardScene") -> dict[str, A
                         err(node.lineno, "self.begin_frame needs a literal duration as its second argument")
                 elif f.attr == "end_frame":
                     end_count += 1
+            fname = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+            if fname in LATEX_CLASSES:
+                for a in node.args:
+                    if isinstance(a, ast.Constant) and isinstance(a.value, str) and INDIC_TEXT.search(a.value):
+                        err(node.lineno, f"{fname} cannot typeset Hindi/Bengali text: put the words in Text(...) "
+                                         "and keep only the formula in MathTex")
+                        break
             if isinstance(f, ast.Attribute) and f.attr in POSITIONING_METHODS:
                 for a in node.args:
                     if _is_get_method_ref(a):

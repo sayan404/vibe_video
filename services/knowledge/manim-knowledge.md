@@ -55,6 +55,9 @@ the video standing still, or any still stretch longer than 6 s, sends the script
   moving a point or tangent, `Transform` from one step to the next, an arrow growing.
 - Longer `run_time` (2-4 s) for things the narration dwells on; 0.5-1 s for small labels.
 - Animations must not exceed the frame time either (an overrun stretches the video).
+- When the scene lists when each narration sentence is spoken, start the visual for a
+  sentence at its time: `self.wait_until(3.4)` waits until 3.4 s into the frame (it does
+  nothing if that time has passed), then play that sentence's animations.
 
 ## 3. Layout grid (16:9 frame, x from -7.1 to 7.1, y from -4 to 4)
 
@@ -81,6 +84,10 @@ the video standing still, or any still stretch longer than 6 s, sends the script
 - `Formula`/`MathTex` use LaTeX when it is installed and fall back to plain text otherwise,
   so write normal LaTeX math. Do not put words in math mode; use `\text{...}` sparingly.
 - Indian notation: decimal point ".", "₹" for money, SI unit symbols (m, s, kg, N, m/s²).
+- Hindi or Bengali videos: every word on screen is in that language, in `Text("...")` or
+  `Label("...")` (the fonts are installed). Never put Hindi or Bengali inside `MathTex`,
+  `Tex` or `Formula` (LaTeX cannot typeset them; the check rejects it). Keep formulas,
+  digits and units in standard notation: `Text("भिन्न जोड़ना")` next to `Formula(r"\frac{1}{2}")`.
 - Colour code consistently within a video: one colour per quantity (e.g. force RED,
   velocity GREEN, the quantity being found YELLOW).
 

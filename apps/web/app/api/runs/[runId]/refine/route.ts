@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { runRefinement } from "../../../../../../../services/pipeline/export";
 import { errorResponse } from "../../../_lib/errors";
+import { requireAdmin } from "../../../_lib/viewer";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,6 +13,7 @@ export async function POST(
     { params }: { params: Promise<{ runId: string }> }
 ) {
     try {
+    await requireAdmin(req);
         const { runId } = await params;
         const body = await req.json().catch(() => null);
         const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";

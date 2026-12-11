@@ -1,4 +1,5 @@
 import { getPool, type Db } from "../db/pool.js";
+import type { NarrationBeat } from "../pipeline/captions.js";
 import type { Brief, IntakeQuestion, Plan, SceneRoute, SceneSpec } from "./schemas.js";
 
 /** Database access for planned runs: scenes (versioned), plans, questions, fix memory. */
@@ -36,6 +37,10 @@ export interface SceneRow {
   pending_fix: { signature: string; errorClass: string; error: string } | null;
   patches: number;
   note: string | null;
+  /** When each narration sentence is spoken (null: one block, timed by length). */
+  narration_beats: NarrationBeat[] | null;
+  /** "tts", "user" (recorded by the user) or null (no voice). */
+  voice_source: "tts" | "user" | null;
   updated_at: Date;
 }
 
@@ -49,17 +54,20 @@ export async function insertSceneVersion(
     seconds?: number | null; audioPath?: string | null; audioSeconds?: number | null; codePath?: string | null;
     cleanCodePath?: string | null; clipPath?: string | null; clipSeconds?: number | null; patches?: number;
     history?: SceneHistoryEntry[]; note?: string | null;
+    narrationBeats?: NarrationBeat[] | null; voiceSource?: SceneRow["voice_source"];
   },
   c?: Db
 ): Promise<void> {
   await db(c).query(
     `INSERT INTO scenes (run_id, scene_id, version, position, route, spec, seconds, audio_path, audio_seconds,
-                         code_path, clean_code_path, clip_path, clip_seconds, patches, history, note)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                         code_path, clean_code_path, clip_path, clip_seconds, patches, history, note,
+                         narration_beats, voice_source)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
      ON CONFLICT (run_id, scene_id, version) DO NOTHING`,
     [row.runId, row.sceneId, row.version, row.position, row.route, JSON.stringify(row.spec), row.seconds ?? null,
      row.audioPath ?? null, row.audioSeconds ?? null, row.codePath ?? null, row.cleanCodePath ?? null,
-     row.clipPath ?? null, row.clipSeconds ?? null, row.patches ?? 0, JSON.stringify(row.history ?? []), row.note ?? null]
+     row.clipPath ?? null, row.clipSeconds ?? null, row.patches ?? 0, JSON.stringify(row.history ?? []), row.note ?? null,
+     row.narrationBeats ? JSON.stringify(row.narrationBeats) : null, row.voiceSource ?? null]
   );
 }
 
@@ -107,9 +115,10 @@ type SceneUpdate = Partial<{
   code_path: string | null; clean_code_path: string | null; clip_path: string | null; clip_seconds: number | null;
   timeline: unknown; thumb_path: string | null; frames: string[] | null; qa: unknown;
   pending_fix: SceneRow["pending_fix"]; note: string | null; spec: SceneSpec; route: SceneRoute; patches: number;
+  narration_beats: NarrationBeat[] | null; voice_source: SceneRow["voice_source"];
 }>;
 
-const JSON_COLUMNS = new Set(["timeline", "frames", "qa", "pending_fix", "spec"]);
+const JSON_COLUMNS = new Set(["timeline", "frames", "qa", "pending_fix", "spec", "narration_beats"]);
 
 export async function updateScene(runId: string, sceneId: string, version: number, fields: SceneUpdate, c?: Db): Promise<void> {
   const keys = Object.keys(fields) as Array<keyof SceneUpdate>;

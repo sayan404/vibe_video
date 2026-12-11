@@ -12,6 +12,7 @@ import { ensureDir, runDirOf } from "../paths.js";
 import { estimateStepUsd, routeCatalog, SCENE_ROUTE_DEFS } from "../registry.js";
 import { BriefSchema, PlanSchema, type Brief, type Plan } from "../schemas.js";
 import { componentCatalog } from "../templateScript.js";
+import { spokenLanguage } from "../../voice/language.js";
 
 /** Questions are asked at most once (intake round 1). */
 async function answeredText(runId: string): Promise<{ text: string; asked: boolean }> {
@@ -137,6 +138,7 @@ export function planPromptVars(ctx: RunContext, research: string, feedback: stri
   const wpm = narrationWpm();
   return {
     curriculum: ctx.curriculumText,
+    language: spokenLanguage(ctx.language),
     brief: briefText(ctx.brief!),
     research: research ? `\nRESEARCH NOTES\n${research}` : "",
     seconds: ctx.input.seconds,

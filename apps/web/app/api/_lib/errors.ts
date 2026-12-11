@@ -4,9 +4,13 @@ import { RunBusyError, RunNotFoundError } from "../../../../../services/pipeline
 import { DatabaseNotConfiguredError } from "../../../../../services/db/pool";
 import { StageError } from "../../../../../services/studio/runs";
 import { NothingToShareError } from "../../../../../services/delivery/videos";
+import { AccessError } from "../../../../../services/auth/access";
 
 /** Maps pipeline errors to HTTP responses. Folders starting with "_" are not routes. */
 export function errorResponse(error: unknown, context: string): NextResponse {
+  if (error instanceof AccessError) {
+    return NextResponse.json({ error: error.message }, { status: error.status });
+  }
   if (error instanceof RunNotFoundError) {
     return NextResponse.json({ error: error.message }, { status: 404 });
   }

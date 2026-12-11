@@ -43,7 +43,7 @@ export async function assembleStep(n: ClaimedNode): Promise<GraphPatch> {
   await concatClips(runId, dir, scenes.map((s) => s.clip_path!), joined);
 
   const cues = buildCaptionCues(
-    scenes.map((s, i) => ({ frameId: i + 1, voiceoverScript: s.spec.narration })),
+    scenes.map((s, i) => ({ frameId: i + 1, voiceoverScript: s.spec.narration, beats: s.narration_beats })),
     sceneCaptionTimeline(scenes)
   );
   const srt = path.join(dir, "captions.srt");

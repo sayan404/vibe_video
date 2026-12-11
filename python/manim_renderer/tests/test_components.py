@@ -199,6 +199,42 @@ def test_probe_pads_frames_to_narration_time(tmp_path):
     assert t["staticShare"] == pytest.approx(6.5 / 8)
 
 
+def test_wait_until_starts_a_sentence_on_time(tmp_path):
+    p = _scene(tmp_path, """
+        # Frame 1: Beats
+        self.begin_frame(1, 8)
+        self.play(FadeIn(Text("a")), run_time=1)
+        self.wait_until(4)
+        self.play(FadeIn(Text("b").shift(DOWN)), run_time=1)
+        self.wait_until(100)  # past the frame: never runs into the fade out
+        self.end_frame()
+    """)
+    f = _probe(p, tmp_path)["timeline"]["frames"][0]
+    assert f["actual"] == pytest.approx(8.0)
+    assert f["overrun"] == pytest.approx(0.0)
+    assert f["animated"] == pytest.approx(2.5)  # two 1 s fade-ins + the 0.5 s fade out
+
+
+def test_hindi_and_bengali_text_render(tmp_path):
+    p = _scene(tmp_path, """
+        # Frame 1: Languages
+        self.begin_frame(1, 3)
+        self.play(FadeIn(Text("भिन्नों को जोड़ना").shift(UP)), FadeIn(Text("ভগ্নাংশ যোগ")), run_time=1)
+        self.end_frame()
+    """)
+    r = _probe(p, tmp_path)
+    assert r["timeline"]["errors"] == []
+
+
+def test_lint_rejects_indic_text_in_latex():
+    hindi = GOOD.replace('Write(Text("hi"))', 'Write(MathTex("भिन्न = 1"))')
+    assert any("cannot typeset Hindi/Bengali" in e["message"] for e in lint_script(hindi)["errors"])
+    bengali = GOOD.replace('Write(Text("hi"))', 'Write(Tex("ভগ্নাংশ"))')
+    assert any("cannot typeset" in e["message"] for e in lint_script(bengali)["errors"])
+    ok = GOOD.replace('Write(Text("hi"))', 'Write(Text("भिन्न"))')
+    assert lint_script(ok)["errors"] == []
+
+
 def test_probe_reports_overrun(tmp_path):
     p = _scene(tmp_path, """
         # Frame 1: Long

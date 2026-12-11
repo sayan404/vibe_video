@@ -1,4 +1,5 @@
 import { generateJson } from "../../llm/claude.js";
+import { languageInstruction, spokenLanguage } from "../../voice/language.js";
 import type { ClaimedNode, GraphPatch } from "../../orchestrator/store.js";
 import { compileBuild, type BuildSceneRef } from "../compiler.js";
 import { enforceBudget, fillPrompt, inStep, loadRunContext } from "../context.js";
@@ -34,7 +35,10 @@ export async function refineStep(n: ClaimedNode): Promise<GraphPatch> {
     generateJson({
       task: "planedit",
       schema: RefinePlanSchema,
-      prompt: fillPrompt("refine", { outline, request, routes: SCENE_ROUTES.join(", ") }),
+      prompt: fillPrompt("refine", {
+        outline, request, routes: SCENE_ROUTES.join(", "), language: spokenLanguage(ctx.language),
+        languageRule: languageInstruction(ctx.language),
+      }),
       maxTokens: 6000,
     })
   );
@@ -70,7 +74,8 @@ export async function refineStep(n: ClaimedNode): Promise<GraphPatch> {
       await insertSceneVersion({
         runId, sceneId: e.scene, version, position: cur.position, route, spec, patches: cur.patches,
         seconds: renarrate ? null : cur.seconds, audioPath: renarrate ? null : cur.audio_path,
-        audioSeconds: renarrate ? null : cur.audio_seconds, note: noteFor(e),
+        audioSeconds: renarrate ? null : cur.audio_seconds, narrationBeats: renarrate ? null : cur.narration_beats,
+        voiceSource: renarrate ? null : cur.voice_source, note: noteFor(e),
       });
       await updateScene(runId, e.scene, cur.version, { status: "superseded" });
       refs.push({ sceneId: e.scene, version, mode: modeFor(route), qa: spec.qa !== "none", narrate: renarrate });

@@ -24,7 +24,7 @@ HOW TO PLAN
 - {{sceneRange}} scenes. Structure: a short hook or question; the intuition shown visually;
   the formal idea (definition, law, formula); at least one worked example with real numbers
   for this class; a recap of the key result. Address the brief's misconceptions where natural.
-- One idea per scene. Narration: plain spoken English a teacher would say, 1-4 sentences,
+- One idea per scene. Narration: plain spoken {{language}} a teacher would say, 1-4 sentences,
   at most 80 words per scene. No symbols or LaTeX in narration: say "x squared", "F equals
   m a", "one by two". Use the board's terms, SI units, Indian examples where they help.
 - `visual`: describe concretely what appears and moves, in the order the narration

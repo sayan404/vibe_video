@@ -99,14 +99,21 @@ export async function recordLlmUsage(
   return entry;
 }
 
-export async function recordTtsUsage(e: { provider: string; model: string; characters: number }): Promise<void> {
+/** Text-to-speech cost: `usd` when the provider prices it, else VV_TTS_USD_PER_1K_CHARS. */
+export async function recordTtsUsage(e: { provider: string; model: string; characters: number; usd?: number }): Promise<void> {
+  const { usd, ...rest } = e;
   await append({
     kind: "tts",
     at: new Date().toISOString(),
     phase: scopeStore.getStore()?.phase ?? "(none)",
-    ...e,
-    usd: (e.characters / 1000) * ttsUsdPer1kChars(),
+    ...rest,
+    usd: usd ?? (e.characters / 1000) * ttsUsdPer1kChars(),
   });
+}
+
+/** Sarvam Bulbul price in INR per 1,000 characters (VV_SARVAM_INR_PER_1K_CHARS, default 3). */
+export function sarvamUsd(characters: number): number {
+  return (characters / 1000) * numberEnv("VV_SARVAM_INR_PER_1K_CHARS", 3) / usdToInrRate();
 }
 
 export interface UsageTotals {

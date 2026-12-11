@@ -161,6 +161,19 @@ class _VVFrames:
         self._vv_frames.append(cur)
         self._vv_current = None
 
+    def wait_until(self, t: float) -> None:
+        """Wait until `t` seconds into the current frame (a narration sentence's start).
+
+        Does nothing if that time has passed; never waits into the frame's fade out.
+        """
+        cur = self._vv_current
+        if cur is None:
+            return
+        limit = cur["planned"] - END_FADE_SECONDS
+        remaining = min(float(t), limit) - (self.time - cur["start"])
+        if remaining > 0.01:
+            self.wait(remaining)
+
     def keep_on_screen(self, *mobs: Mobject) -> None:
         """Keep these mobjects across all later end_frame() calls (e.g. a running header)."""
         self._vv_keep.extend(mobs)

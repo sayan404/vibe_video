@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 
 import { summarizeUsage, type UsageSummary } from "../llm/usage.js";
 import { wakeWorkers } from "../orchestrator/executor.js";
@@ -8,18 +9,22 @@ import {
   type NodeRow, type RunStage,
 } from "../orchestrator/store.js";
 import { getPool } from "../db/pool.js";
+import { assertCanBuild, assertCanPlan, lockUser, type Viewer } from "../auth/access.js";
+import { hostPath, runInSandboxOrThrow } from "../sandbox/runner.js";
+import { probeDurationSeconds } from "../utils/videoFrames.js";
 import { activeShareLink, videoLinks, type ShareLink, type VideoLinks } from "../delivery/videos.js";
 import { compileBuild, node, parseStepId } from "./compiler.js";
 import { PlannedRunInputSchema, runBudgetUsd, type PlannedRunInput } from "./context.js";
 import {
-  approvePlanRow, getPlan, getRunRow, insertPlan, insertSceneVersion, listPlans, listQuestions, listSceneRows,
-  saveAnswers, type SceneRow,
+  approvePlanRow, getPlan, getRunRow, insertPlan, insertSceneVersion, latestVersion, listPlans, listQuestions,
+  listSceneRows, saveAnswers, updateScene, type SceneRow,
 } from "./db.js";
 import { validatePlan } from "./guardrails.js";
-import { ensureDir, runDirOf } from "./paths.js";
+import { ensureDir, runDirOf, slash } from "./paths.js";
 import { SCENE_ROUTE_DEFS } from "./registry.js";
 import { PlanEditSchema, type IntakeQuestion, type Plan, type QaVerdict, type SceneSpec } from "./schemas.js";
 import { estimatePlanUsd } from "./steps/planning.js";
+import { secondsForAudio } from "./steps/scene.js";
 
 /**
  * API of planned runs: what the web app calls. Each action checks the run's stage
@@ -43,12 +48,21 @@ async function ensureReady(): Promise<void> {
   await ensureDatabaseReady();
 }
 
-export async function createPlannedRun(raw: unknown): Promise<string> {
+/** Who is acting: the signed-in account (null for scripts and tests: no owner, no limits). */
+export type Actor = Pick<Viewer, "userId" | "isAdmin"> | null;
+
+export async function createPlannedRun(raw: unknown, actor: Actor = null): Promise<string> {
   const input: PlannedRunInput = PlannedRunInputSchema.parse(raw);
   await ensureReady();
   const runId = randomUUID();
   await ensureDir(runDirOf(runId));
-  await insertPlannedRun(runId, input, { addNodes: [node("intake", "intake.1", null, { round: 1 })], stage: "UNDERSTANDING" });
+  await insertPlannedRun(runId, input, { addNodes: [node("intake", "intake.1", null, { round: 1 })], stage: "UNDERSTANDING" }, "user", {
+    userId: actor?.userId ?? null,
+    check: actor ? async (c) => {
+      await lockUser(c, actor.userId);
+      await assertCanPlan(actor, c);
+    } : undefined,
+  });
   wakeWorkers();
   return runId;
 }
@@ -124,9 +138,14 @@ export async function regeneratePlan(runId: string, feedback: string): Promise<v
 }
 
 /** Approves the latest plan: scene rows v1 and the whole build graph, in one transaction. */
-export async function approvePlan(runId: string): Promise<void> {
+export async function approvePlan(runId: string, actor: Actor = null): Promise<void> {
   await scheduleGraph(runId, async ({ c, run }) => {
     requireStage(run.stage, ["AWAITING_APPROVAL"], "approve the plan");
+    if (actor) {
+      // The build is what spends: one free video is used when a plan is approved.
+      await lockUser(c, actor.userId);
+      await assertCanBuild(actor, c);
+    }
     const plan = await getPlan(runId, run.plan_version, c);
     if (!plan) throw new StageError(run.stage, "approve (no plan)");
     await approvePlanRow(runId, plan.version, c);
@@ -162,6 +181,84 @@ export async function refineRun(runId: string, request: string): Promise<void> {
   wakeWorkers();
 }
 
+// ---- your own voice -------------------------------------------------------------------
+
+export const RECORDING_LIMITS = { maxBytes: 10 * 1024 * 1024, maxSeconds: 60, minSeconds: 0.5 };
+
+const RECORDING_TYPES: Record<string, string> = {
+  "audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/aac": "aac",
+  "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav",
+  "video/webm": "webm",
+};
+
+export class RecordingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RecordingError";
+  }
+}
+
+/**
+ * Replaces a delivered scene's narration with the user's recording. Only that scene is
+ * re-timed (or rebuilt, for template scenes) and rendered again; no AI is used. The
+ * captions keep showing the scene's written narration.
+ */
+export async function useRecordedVoice(
+  runId: string, sceneId: string, audio: { bytes: Buffer; type: string }
+): Promise<void> {
+  runDirOf(runId);
+  const ext = RECORDING_TYPES[audio.type.split(";")[0]!.trim().toLowerCase()];
+  if (!ext) throw new RecordingError("Upload an audio file (webm, ogg, m4a, mp3 or wav).");
+  if (audio.bytes.length > RECORDING_LIMITS.maxBytes) throw new RecordingError("The recording is larger than 10 MB.");
+  if (audio.bytes.length < 1000) throw new RecordingError("The recording is empty.");
+  const run = await getRunRow(runId);
+  requireStage(run.stage, ["COMPLETED"], "use a recording");
+  const current = await latestVersion(runId, sceneId);
+  if (!current || !["ready", "degraded"].includes(current.status)) {
+    throw new RecordingError("This scene has no finished version to put your voice on.");
+  }
+
+  // Convert outside the transaction (slow): mono, even loudness, leading silence trimmed.
+  const dir = await ensureDir(path.join(runDirOf(runId), "voice"));
+  const stamp = Date.now();
+  const raw = path.join(dir, `${sceneId}-${stamp}.${ext}`);
+  const out = path.join(dir, `${sceneId}-${stamp}.wav`);
+  await writeFile(raw, audio.bytes);
+  await runInSandboxOrThrow({
+    tool: "ffmpeg",
+    label: "recorded-voice",
+    workDir: runDirOf(runId),
+    timeoutMs: 2 * 60 * 1000,
+    args: ["-y", "-i", hostPath(raw), "-vn", "-af",
+      "silenceremove=start_periods=1:start_threshold=-45dB,loudnorm=I=-16:TP=-1.5:LRA=11", "-ac", "1", "-ar", "48000",
+      "-c:a", "pcm_s16le", hostPath(out)],
+  });
+  const seconds = await probeDurationSeconds(out);
+  if (seconds < RECORDING_LIMITS.minSeconds) throw new RecordingError("The recording has no sound.");
+  if (seconds > RECORDING_LIMITS.maxSeconds) throw new RecordingError("Keep each scene's recording under 60 seconds.");
+
+  await scheduleGraph(runId, async ({ c, run, nodes }) => {
+    requireStage(run.stage, ["COMPLETED"], "use a recording");
+    const cur = await latestVersion(runId, sceneId, c);
+    if (!cur || cur.version !== current.version) throw new StageError(run.stage, "use a recording (the scene changed)");
+    const version = cur.version + 1;
+    await insertSceneVersion({
+      runId, sceneId, version, position: cur.position, route: cur.route, spec: cur.spec, patches: cur.patches,
+      seconds: secondsForAudio(seconds), audioPath: slash(out), audioSeconds: seconds,
+      narrationBeats: null, voiceSource: "user", note: "Narration recorded by the user.",
+    }, c);
+    await updateScene(runId, sceneId, cur.version, { status: "superseded" }, c);
+    const round = nodes.filter((x) => x.route === "assemble").length;
+    const mode = SCENE_ROUTE_DEFS[cur.route].aiCode ? ("retime" as const) : ("template" as const);
+    return {
+      ...compileBuild([{ sceneId, version, mode, qa: false, narrate: false }], round, false),
+      stage: "BUILDING",
+      events: [{ kind: "voice_recorded", nodeId: null, data: { sceneId, version, seconds: Math.round(seconds * 10) / 10 } }],
+    };
+  }, "user");
+  wakeWorkers();
+}
+
 // ---- view -----------------------------------------------------------------------------
 
 export interface SceneView {
@@ -176,6 +273,8 @@ export interface SceneView {
   seconds: number | null;
   clipSeconds: number | null;
   hasThumb: boolean;
+  /** "tts", "user" (the user's recording) or null (no voice). */
+  voice: SceneRow["voice_source"];
   qa: QaVerdict | null;
   note: string | null;
   history: SceneRow["history"];
@@ -262,7 +361,7 @@ export async function getPlannedRunView(runId: string): Promise<PlannedRunView> 
     .map((s): SceneView => ({
       sceneId: s.scene_id, version: s.version, position: s.position, route: s.route, title: s.spec.title,
       goal: s.spec.goal, narration: s.spec.narration, status: s.status, seconds: s.seconds, clipSeconds: s.clip_seconds,
-      hasThumb: Boolean(s.thumb_path), qa: (s.qa as QaVerdict | null) ?? null, note: s.note,
+      hasThumb: Boolean(s.thumb_path), voice: s.voice_source, qa: (s.qa as QaVerdict | null) ?? null, note: s.note,
       history: rows.filter((r) => r.scene_id === s.scene_id).flatMap((r) => r.history).slice(-12),
       steps: nodes
         .filter((x) => x.scene_id === s.scene_id && (parseStepId(x.node_id).version === s.version || x.route === "supervise"))
@@ -329,13 +428,17 @@ export interface PlannedRunSummary {
   title: string | null;
 }
 
-export async function listPlannedRuns(limit = 100): Promise<PlannedRunSummary[]> {
+/** The viewer's runs (admins and scripts: every run, including runs made before login). */
+export async function listPlannedRuns(viewer: Actor = null, limit = 100): Promise<PlannedRunSummary[]> {
   await ensureReady();
+  const all = !viewer || viewer.isAdmin;
   const { rows } = await getPool().query<{
     run_id: string; created_at: Date; stage: string | null; status: string; input: { request?: string }; brief: { title?: string } | null;
   }>(
-    "SELECT run_id, created_at, stage, status, input, brief FROM runs WHERE kind = 'planned' ORDER BY created_at DESC LIMIT $1",
-    [limit]
+    `SELECT run_id, created_at, stage, status, input, brief FROM runs
+     WHERE kind = 'planned' AND ($2::boolean OR user_id = $3)
+     ORDER BY created_at DESC LIMIT $1`,
+    [limit, all, viewer?.userId ?? null]
   );
   return rows.map((r) => ({
     runId: r.run_id, createdAt: r.created_at.toISOString(), stage: r.stage, status: r.status,

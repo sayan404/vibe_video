@@ -1,7 +1,6 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { synthesizeVoiceover } from "../../gemini/voiceSynthesizer.js";
 import { generateJson, generateText, type ClaudeTask } from "../../llm/claude.js";
 import { sceneKnowledge } from "../../knowledge/index.js";
 import type { ClaimedNode, GraphPatch } from "../../orchestrator/store.js";
@@ -19,7 +18,8 @@ import {
   type SceneRow,
 } from "../db.js";
 import { LIMITS } from "../guardrails.js";
-import { ensureDir, sceneClassName, sceneDirOf, slash } from "../paths.js";
+import { ensureDir, runDirOf, sceneClassName, sceneDirOf, slash } from "../paths.js";
+import { beatsText, synthesizeNarration } from "../../voice/narration.js";
 import { SCENE_ROUTE_DEFS } from "../registry.js";
 import { QaVerdictSchema } from "../schemas.js";
 import { templateScript, templateSpec, titleCardScript } from "../templateScript.js";
@@ -57,16 +57,35 @@ export async function narrateStep(n: ClaimedNode): Promise<void> {
   if (!voiceEnabled(ctx)) {
     await updateScene(n.runId, r.sceneId, r.version, {
       seconds: frameSecondsFor(scene.spec.narration), audio_path: null, audio_seconds: null,
+      narration_beats: null, voice_source: null,
     });
     return;
   }
   await enforceBudget(n.runId, "narrate");
-  const out = path.join(dir, "narration.mp3");
-  const audio = await inStep(n, () => synthesizeVoiceover(scene.spec.narration, slash(out)));
-  const audioSeconds = await probeDurationSeconds(audio);
-  // A short breath after the narration, and room for the scene's fade out.
-  const seconds = Math.max(3, Math.round((audioSeconds + 1.0) * 10) / 10);
-  await updateScene(n.runId, r.sceneId, r.version, { seconds, audio_path: slash(audio), audio_seconds: audioSeconds });
+  // Sentence by sentence: the timing of each sentence drives captions and animation beats.
+  const audio = await inStep(n, () =>
+    synthesizeNarration(n.runId, scene.spec.narration, ctx.language, dir, runDirOf(n.runId))
+  );
+  await updateScene(n.runId, r.sceneId, r.version, {
+    seconds: secondsForAudio(audio.seconds), audio_path: slash(audio.path), audio_seconds: audio.seconds,
+    narration_beats: audio.beats, voice_source: "tts",
+  });
+}
+
+/** Scene length for narration audio: a short breath after it and room for the fade out. */
+export function secondsForAudio(audioSeconds: number): number {
+  return Math.max(3, Math.round((audioSeconds + 1.0) * 10) / 10);
+}
+
+/** The sentence timing block of the scene prompt (only when there is more than one sentence). */
+function beatsBlock(scene: SceneRow): string {
+  const beats = scene.narration_beats;
+  if (!beats || beats.length < 2) return "";
+  return [
+    "- When each sentence is spoken (seconds from the scene start). Show what a sentence is about as it",
+    "  starts: self.wait_until(t) waits until t seconds into the frame (does nothing if already past).",
+    beatsText(beats),
+  ].join("\n");
 }
 
 // ---- build ----------------------------------------------------------------------------
@@ -167,6 +186,7 @@ export async function buildStep(n: ClaimedNode): Promise<void> {
       endState: spec.endState || "anything (it fades out)",
       prevEnd: nb.prev?.spec.endState || "nothing (this is the first scene)",
       nextStart: nb.next?.spec.startState || "nothing",
+      beats: beatsBlock(scene),
       extra: scene.note ? `\nREBUILD NOTES (follow these): ${scene.note}` : "",
     });
     const text = await inStep(n, async () =>

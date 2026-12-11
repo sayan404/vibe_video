@@ -2,6 +2,7 @@ import { readFile } from "fs/promises";
 import { NextResponse } from "next/server";
 import { loadRunState } from "../../../../../../../services/pipeline/export";
 import { errorResponse } from "../../../_lib/errors";
+import { requireAdmin } from "../../../_lib/viewer";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -25,6 +26,7 @@ export async function GET(
     { params }: { params: Promise<{ runId: string }> }
 ) {
     try {
+    await requireAdmin(request);
         const { runId } = await params;
         const key = new URL(request.url).searchParams.get("key");
 

@@ -1,8 +1,10 @@
 import { StudioCreateForm, StudioRunsList } from "../components/StudioClient";
+import { pageViewer } from "../api/_lib/viewer";
 
 export const dynamic = "force-dynamic";
 
-export default function StudioPage() {
+export default async function StudioPage() {
+  await pageViewer("/studio");
   return (
     <div style={{ maxWidth: 1000, margin: "0 auto", padding: "40px 32px", display: "grid", gap: 32 }}>
       <section className="glass" style={{ borderRadius: 24, padding: 32, display: "grid", gap: 20 }}>

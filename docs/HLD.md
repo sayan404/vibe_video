@@ -828,6 +828,23 @@ four env vars are set (otherwise local disk with HMAC-signed links); share links
 revocable pages at `/s/<token>`; live progress is SSE fed by Postgres `LISTEN vv_run_events`, with
 polling as the fallback. Until login, everyone can download and share.
 
+Milestone 7 is built with these decisions: English, Hindi and Bengali per video; Hindi/Bengali
+voiced by Sarvam Bulbul (Deepgram stays for English); all on-screen text in the narration
+language, formulas in standard notation (a lint rule keeps Indic text out of LaTeX; the render
+image has the Noto fonts); narration synthesized per sentence and joined with a 0.25 s pause, the
+sentence times stored per scene (`narration_beats`) and used for captions and for
+`self.wait_until(t)` animation beats; "Record my voice" after delivery re-times only that scene
+(template scenes are rebuilt, AI scenes keep their code with the new length).
+
+Milestone 8 (login only; payments later) is built with these decisions: Better Auth in the
+Next.js app with Google sign-in only; its tables (`users`, `sessions`, `accounts`,
+`verifications`, snake_case columns) come from migration 5; `runs.user_id` is set at creation and
+every Studio API checks ownership (others get 404); `VV_ADMIN_EMAILS` see all runs, including
+runs from before login, and are the only users of the legacy phase pipeline (pages and
+`/api/runs/*`); open sign-ups with a free allowance (`VV_FREE_VIDEOS`, counted when a plan is
+approved, and `VV_FREE_PLANS`), checked under a per-user advisory lock; share pages and signed
+media links stay public. The notifier now finds the owner's address in `users`.
+
 ## 11. Still open
 
 1. **Final pack prices.** Standard packs are seeded (section 4.1) and editable from the admin page. The first video cost 172 credits, so re-measure with the milestone 4 eval (`npm run eval -- --yes`) and then set them.

@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import { Readable } from "stream";
 import { loadRunState } from "../../../../../../../services/pipeline/export";
 import { errorResponse } from "../../../_lib/errors";
+import { requireAdmin } from "../../../_lib/viewer";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,6 +40,7 @@ export async function GET(
     { params }: { params: Promise<{ runId: string }> }
 ) {
     try {
+    await requireAdmin(req);
         const { runId } = await params;
         const state = await loadRunState(runId);
         const videoPath = state.artifacts.renderedVideoPath;

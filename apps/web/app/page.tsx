@@ -1,7 +1,11 @@
 import { CreateProjectForm } from "./components/RunClient";
+import { getViewer } from "./api/_lib/viewer";
 import { MathematicalHeroAnimation } from "./components/MathematicalHeroAnimation";
 
-export default function HomePage() {
+export const dynamic = "force-dynamic";
+
+export default async function HomePage() {
+  const viewer = await getViewer().catch(() => null);
   return (
     <div style={{ paddingBottom: 100 }}>
       {/* Hero Section */}
@@ -151,7 +155,19 @@ export default function HomePage() {
           <p style={{ color: "#888", fontSize: 18, maxWidth: 600, marginInline: "auto" }}>Enter a topic below and let the AI build your cinematic algorithm visualization.</p>
         </div>
         <div className="glass" style={{ padding: 40, borderRadius: 32 }}>
-          <CreateProjectForm />
+          {viewer?.isAdmin ? (
+            // The older phase pipeline (admins only).
+            <CreateProjectForm />
+          ) : (
+            <div style={{ textAlign: "center", display: "grid", gap: 16, justifyItems: "center" }}>
+              <p style={{ color: "#aaa", margin: 0 }}>
+                Plan a lesson video scene by scene, review it, and get a narrated video with captions.
+              </p>
+              <a href="/studio" style={{ background: "#fff", color: "#000", fontWeight: 700, padding: "14px 28px", borderRadius: 14, textDecoration: "none" }}>
+                {viewer ? "Open Studio" : "Sign in and start free"}
+              </a>
+            </div>
+          )}
         </div>
       </section>
     </div>

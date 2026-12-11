@@ -1,10 +1,14 @@
 import type { ReactNode } from "react";
+import { getViewer } from "./api/_lib/viewer";
+import { SignOutButton } from "./components/AuthButtons";
 
 export const metadata = {
   title: "Vibe Video",
 };
 
-export default function RootLayout({ children }: { children: ReactNode }) {
+export default async function RootLayout({ children }: { children: ReactNode }) {
+  // Signed-in account for the header (none when the database or login is not set up).
+  const viewer = await getViewer().catch(() => null);
   return (
     <html lang="en">
       <head>
@@ -89,6 +93,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             <a href="/studio" style={{ color: "#fff", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>Studio</a>
             <a href="/#features" style={{ color: "var(--text-secondary)", fontSize: 14, fontWeight: 500, textDecoration: "none" }}>Features</a>
             <a href="/#how-it-works" style={{ color: "var(--text-secondary)", fontSize: 14, fontWeight: 500, textDecoration: "none" }}>How it works</a>
+            {viewer?.isAdmin && (
             <a href="/dashboard" style={{ 
               backgroundColor: "#fff",
               color: "#000", 
@@ -99,6 +104,18 @@ export default function RootLayout({ children }: { children: ReactNode }) {
               borderRadius: 12,
               transition: "transform 0.2s"
             }}>Dashboard</a>
+            )}
+            {viewer ? (
+              <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                {viewer.image
+                  ? <img src={viewer.image} alt="" width={28} height={28} referrerPolicy="no-referrer" style={{ borderRadius: "50%" }} />
+                  : null}
+                <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>{viewer.name}</span>
+                <SignOutButton />
+              </span>
+            ) : (
+              <a href="/login" style={{ color: "#fff", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>Sign in</a>
+            )}
           </nav>
         </div>
         <main>{children}</main>

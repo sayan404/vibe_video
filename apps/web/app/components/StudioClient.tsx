@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { BOARDS, type Curriculum } from "./RunClient";
 
@@ -84,6 +84,7 @@ export function StudioCreateForm() {
   const [subject, setSubject] = useState<Subject>("math");
   const [seconds, setSeconds] = useState(90);
   const [voice, setVoice] = useState(true);
+  const [language, setLanguage] = useState<"en" | "hi" | "bn">("en");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const classes = useMemo(() => {
@@ -95,12 +96,20 @@ export function StudioCreateForm() {
     if (!classes.includes(classLevel)) setClassLevel(classes[0]!);
   }, [classes, classLevel]);
 
+  // Free allowance until payments exist (admins: unlimited).
+  const [allowance, setAllowance] = useState<{ unlimited: boolean; videosUsed: number; videosAllowed: number; plansUsed: number; plansAllowed: number } | null>(null);
+  useEffect(() => {
+    fetch("/api/studio").then((r) => (r.ok ? r.json() : null)).then((d) => setAllowance(d?.allowance ?? null)).catch(() => undefined);
+  }, []);
+  const outOfVideos = allowance && !allowance.unlimited && allowance.videosUsed >= allowance.videosAllowed;
+  const outOfPlans = allowance && !allowance.unlimited && allowance.plansUsed >= allowance.plansAllowed;
+
   async function submit() {
     setBusy(true);
     setError(null);
     try {
       const { runId } = (await post("/api/studio", {
-        request, seconds, voice, curriculum: { board, classLevel, subject },
+        request, seconds, voice, language, curriculum: { board, classLevel, subject },
       })) as { runId: string };
       router.push(`/studio/${runId}`);
     } catch (e) {
@@ -138,6 +147,13 @@ export function StudioCreateForm() {
             {[45, 60, 90, 120, 180, 240].map((s) => <option key={s} value={s}>{s < 60 ? `${s} s` : `${s / 60} min`}</option>)}
           </select>
         </Field>
+        <Field name="Language">
+          <select style={input} value={language} onChange={(e) => setLanguage(e.target.value as "en" | "hi" | "bn")}>
+            <option value="en">English</option>
+            <option value="hi">हिन्दी (Hindi)</option>
+            <option value="bn">বাংলা (Bengali)</option>
+          </select>
+        </Field>
         <Field name="Voice">
           <select style={input} value={voice ? "on" : "off"} onChange={(e) => setVoice(e.target.value === "on")}>
             <option value="on">Narrated</option>
@@ -151,6 +167,13 @@ export function StudioCreateForm() {
           {busy ? "Starting..." : "Plan my video"}
         </Button>
         <span style={{ color: C.soft, fontSize: 13, marginLeft: 12 }}>You review the plan before anything is built.</span>
+        {allowance && !allowance.unlimited && (
+          <div style={{ color: outOfVideos || outOfPlans ? C.warn : C.soft, fontSize: 13, marginTop: 10 }}>
+            {outOfVideos || outOfPlans
+              ? "You have used your free videos. Paid plans are coming soon."
+              : `Free videos: ${allowance.videosAllowed - allowance.videosUsed} of ${allowance.videosAllowed} left.`}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -207,13 +230,13 @@ interface View {
   runId: string;
   stage: string | null;
   status: string;
-  input: { request: string; seconds: number; curriculum: Curriculum; voice: boolean };
+  input: { request: string; seconds: number; curriculum: Curriculum; voice: boolean; language?: "en" | "hi" | "bn" };
   brief: { title?: string } | null;
   questions: { round: number; questions: Array<{ id: string; question: string; options: string[] }> } | null;
   plan: { version: number; plan: { title: string; summary: string; scenes: SceneCard[]; qaFinal: boolean }; estimateUsd: number; source: string; warnings: string[] } | null;
   scenes: Array<{
     sceneId: string; version: number; route: string; title: string; narration: string; status: string; seconds: number | null;
-    clipSeconds: number | null; hasThumb: boolean; qa: { verdict?: string; findings?: string[] } | null; note: string | null;
+    clipSeconds: number | null; hasThumb: boolean; voice: "tts" | "user" | null; qa: { verdict?: string; findings?: string[] } | null; note: string | null;
     history: Array<{ at: string; version: number; step: string; kind: string; summary: string }>;
     steps: Array<{ id: string; route: string; status: string; attempts: number; error: string | null }>; versions: number;
   }>;
@@ -296,6 +319,7 @@ export function StudioRunView({ runId }: { runId: string }) {
           <div>
             <div style={{ ...label, marginBottom: 8 }}>
               {view.input.curriculum.board} Class {view.input.curriculum.classLevel} · {view.input.curriculum.subject === "math" ? "Mathematics" : "Physics"} · about {view.input.seconds} s
+              {view.input.language === "hi" ? " · Hindi" : view.input.language === "bn" ? " · Bengali" : ""}
             </div>
             <div className="brand" style={{ fontSize: "1.8rem", fontWeight: 800 }}>{title}</div>
           </div>
@@ -486,6 +510,7 @@ function SceneGrid({ view }: { view: View }) {
                 <div style={{ fontSize: 12, color: C.soft }}>
                   {s.route.replace("scene.", "")}{s.versions > 1 ? ` · v${s.version}` : ""}{s.clipSeconds ? ` · ${s.clipSeconds.toFixed(1)} s` : ""}
                   {s.qa?.verdict ? ` · check: ${s.qa.verdict}` : ""}
+                  {s.voice === "user" ? " · your voice" : ""}
                 </div>
                 <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                   {s.steps.filter((x) => x.status !== "superseded").map((x) => (
@@ -503,12 +528,123 @@ function SceneGrid({ view }: { view: View }) {
                     {s.history.map((h, k) => <div key={k} style={{ marginTop: 4 }}>v{h.version} · {h.kind}: {h.summary.slice(0, 200)}</div>)}
                   </details>
                 )}
+                {view.stage === "COMPLETED" && (s.status === "ready" || s.status === "degraded") && (
+                  <VoiceRecorder runId={view.runId} sceneId={s.sceneId} narration={s.narration} />
+                )}
               </div>
             </div>
           );
         })}
       </div>
     </section>
+  );
+}
+
+/**
+ * "Record my voice" for one delivered scene: record in the browser (or pick a file),
+ * listen back, then use it. Only that scene is re-timed and rendered again.
+ */
+function VoiceRecorder({ runId, sceneId, narration }: { runId: string; sceneId: string; narration: string }) {
+  const [open, setOpen] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [clip, setClip] = useState<{ blob: Blob; url: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const recorder = useRef<MediaRecorder | null>(null);
+  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => () => {
+    if (timer.current) clearInterval(timer.current);
+    recorder.current?.stream.getTracks().forEach((t) => t.stop());
+  }, []);
+  useEffect(() => () => { if (clip) URL.revokeObjectURL(clip.url); }, [clip]);
+
+  const stop = () => {
+    if (timer.current) clearInterval(timer.current);
+    recorder.current?.stop();
+    setRecording(false);
+  };
+
+  async function start() {
+    setError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      const type = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"].find((t) => MediaRecorder.isTypeSupported(t));
+      const rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+      const chunks: Blob[] = [];
+      rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+      rec.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
+        setClip({ blob, url: URL.createObjectURL(blob) });
+      };
+      recorder.current = rec;
+      rec.start(250);
+      setClip(null);
+      setElapsed(0);
+      setRecording(true);
+      const began = Date.now();
+      timer.current = setInterval(() => {
+        const s = (Date.now() - began) / 1000;
+        setElapsed(s);
+        if (s >= 60) stop();
+      }, 200);
+    } catch {
+      setError("Could not use the microphone. Allow microphone access, or upload an audio file instead.");
+    }
+  }
+
+  async function upload() {
+    if (!clip) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const form = new FormData();
+      form.append("audio", clip.blob, "recording");
+      const res = await fetch(`/api/studio/${runId}/voice/${sceneId}`, { method: "POST", body: form });
+      if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`);
+      setOpen(false);
+      setClip(null);
+    } catch (e) {
+      setError(String(e instanceof Error ? e.message : e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!open) {
+    return <div><Button onClick={() => setOpen(true)}>Record my voice</Button></div>;
+  }
+  return (
+    <div style={{ display: "grid", gap: 8, borderTop: `1px solid ${C.border}`, paddingTop: 10 }}>
+      <div style={{ fontSize: 12, color: C.soft }}>Read this aloud (up to 60 s):</div>
+      <div style={{ fontSize: 14, lineHeight: 1.5 }}>{narration}</div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        {recording
+          ? <Button kind="danger" onClick={stop}>Stop ({elapsed.toFixed(0)} s)</Button>
+          : <Button onClick={() => void start()}>{clip ? "Record again" : "Start recording"}</Button>}
+        <label style={{ fontSize: 12, color: C.soft, cursor: "pointer" }}>
+          or upload a file
+          <input type="file" accept="audio/*" style={{ display: "none" }} onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) setClip({ blob: f, url: URL.createObjectURL(f) });
+          }} />
+        </label>
+        <Button onClick={() => { stop(); setOpen(false); setClip(null); }}>Close</Button>
+      </div>
+      {clip && !recording && (
+        <div style={{ display: "grid", gap: 8 }}>
+          <audio controls src={clip.url} style={{ width: "100%" }} />
+          <div>
+            <Button kind="primary" disabled={busy} onClick={() => void upload()}>
+              {busy ? "Uploading..." : "Use this recording"}
+            </Button>
+          </div>
+        </div>
+      )}
+      {error && <div style={{ color: C.bad, fontSize: 12 }}>{error}</div>}
+    </div>
   );
 }
 

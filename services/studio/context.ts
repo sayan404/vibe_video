@@ -6,6 +6,7 @@ import { z } from "zod";
 
 import { CurriculumSchema, curriculumContext, curriculumTitle } from "../curriculum/curriculum.js";
 import { summarizeUsage, withUsageScope } from "../llm/usage.js";
+import { LANGUAGES, languageInstruction, type Language } from "../voice/language.js";
 import { BudgetExceededError } from "../orchestrator/errors.js";
 import type { ClaimedNode } from "../orchestrator/store.js";
 import { hostPath, runInSandboxOrThrow } from "../sandbox/runner.js";
@@ -22,6 +23,8 @@ export const PlannedRunInputSchema = z
     curriculum: CurriculumSchema,
     /** Spoken narration (text to speech). Off: captions only, timed by word count. */
     voice: z.boolean().default(true),
+    /** Narration, captions and on-screen text (formulas stay standard notation). */
+    language: z.enum(LANGUAGES).default("en"),
     /** Test runs answered by the fake AI (services/studio/fakeLlm.ts); real workers refuse them. */
     fakeAi: z.boolean().optional(),
   })
@@ -32,8 +35,10 @@ export interface RunContext {
   runId: string;
   input: PlannedRunInput;
   brief: Brief | null;
+  /** Curriculum context plus the language rule (every prompt that writes text gets it). */
   curriculumText: string;
   curriculumLabel: string;
+  language: Language;
   supervisorCalls: number;
   planVersion: number | null;
 }
@@ -45,8 +50,9 @@ export async function loadRunContext(runId: string): Promise<RunContext> {
     runId,
     input,
     brief: row.brief,
-    curriculumText: curriculumContext(input.curriculum),
+    curriculumText: [curriculumContext(input.curriculum), languageInstruction(input.language)].filter(Boolean).join("\n\n"),
     curriculumLabel: curriculumTitle(input.curriculum),
+    language: input.language,
     supervisorCalls: row.supervisor_calls,
     planVersion: row.plan_version,
   };

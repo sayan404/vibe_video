@@ -1,6 +1,7 @@
 import { subscribeRunEvents } from "../../../../../../../services/delivery/live";
 import { getPlannedRunView } from "../../../../../../../services/studio/runs";
 import { errorResponse } from "../../../_lib/errors";
+import { requireRunAccess } from "../../../_lib/viewer";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,6 +16,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ runId: s
   let first: Awaited<ReturnType<typeof getPlannedRunView>>;
   try {
     runId = (await params).runId;
+    await requireRunAccess(req, runId);
     first = await getPlannedRunView(runId);
   } catch (error) {
     return errorResponse(error, "Run events");

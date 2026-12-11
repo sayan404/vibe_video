@@ -15,5 +15,6 @@ do not list is kept exactly as it is (its rendered clip is reused).
 - insert_after: a new scene after the given scene id; fill title, goal, narration, visual
   and route.
 - remove: drop the scene.
-Narration stays plain spoken English (no symbols). Routes: {{routes}}.
+Narration stays plain spoken {{language}} (no symbols). Routes: {{routes}}.
+{{languageRule}}
 If the request is unclear or impossible, return no edits and explain in `summary`.

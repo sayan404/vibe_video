@@ -1,4 +1,5 @@
 import { generateJson } from "../../llm/claude.js";
+import { languageInstruction } from "../../voice/language.js";
 import { getRunWithNodes, type ClaimedNode, type GraphPatch, type NodeRow } from "../../orchestrator/store.js";
 import { sceneChain, type BuildMode } from "../compiler.js";
 import { budgetLeftUsd, fillPrompt, inStep, loadRunContext } from "../context.js";
@@ -150,6 +151,7 @@ export async function superviseStep(n: ClaimedNode): Promise<GraphPatch> {
       patches: current.patches,
       maxPatches: LIMITS.maxPatchesPerScene,
       routes: routeCatalog(),
+      languageRule: languageInstruction(ctx.language) || "Narration in plain spoken English.",
       allowed: current.patches >= LIMITS.maxPatchesPerScene ? "accept_degraded" : allowedActions(trigger).join(", "),
     });
     for (let attempt = 1; attempt <= 2 && !decision; attempt++) {
@@ -218,7 +220,8 @@ export async function compileDecision(
       await insertSceneVersion({
         runId, sceneId, version: nv, position: current.position, route: current.route, spec,
         seconds: (withClip ?? current).seconds, audioPath: (withClip ?? current).audio_path,
-        audioSeconds: (withClip ?? current).audio_seconds, patches: current.patches + 1, note: decision.reason,
+        audioSeconds: (withClip ?? current).audio_seconds, narrationBeats: (withClip ?? current).narration_beats,
+        voiceSource: (withClip ?? current).voice_source, patches: current.patches + 1, note: decision.reason,
         clipPath: withClip?.clip_path ?? null, clipSeconds: withClip?.clip_seconds ?? null,
         codePath: withClip?.code_path ?? null, cleanCodePath: withClip?.clean_code_path ?? null,
       });
@@ -284,7 +287,8 @@ export async function compileDecision(
       runId, sceneId, version: nv, position: current.position, route,
       spec: { ...spec, route, components, narration },
       seconds: narrate ? null : current.seconds, audioPath: narrate ? null : current.audio_path,
-      audioSeconds: narrate ? null : current.audio_seconds, patches: current.patches + 1, note: note || null,
+      audioSeconds: narrate ? null : current.audio_seconds, narrationBeats: narrate ? null : current.narration_beats,
+      voiceSource: narrate ? null : current.voice_source, patches: current.patches + 1, note: note || null,
     });
     await updateScene(runId, sceneId, current.version, { status: "superseded" });
     const c = sceneChain({ sceneId, version: nv, mode, narrate, qa: spec.qa !== "none", assembleId });

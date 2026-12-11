@@ -36,6 +36,25 @@ function brokenScene(className: string, base: string, seconds: number): string {
 const words = (n: number, topic: string) =>
   Array.from({ length: n }, (_, i) => (i % 6 === 0 ? topic : ["we", "see", "how", "the", "parts", "fit"][i % 6])).join(" ") + ".";
 
+/** A short Hindi plan of template scenes (two sentences each, to test sentence timing). */
+function hindiPlan(): Plan {
+  const scene = (title: string, narration: string, components: Plan["scenes"][number]["components"]) => ({
+    id: "x", title, goal: title, route: "scene.template" as const, narration, visual: title, components,
+    caption: "", startState: "", endState: "", qa: "none" as const,
+  });
+  return {
+    title: "भिन्नों को जोड़ना", summary: "हर बराबर करके भिन्न जोड़ना।", style: "भिन्न नीले रंग में।", qaFinal: false,
+    scenes: [
+      scene("भिन्नों को जोड़ना", "आज हम दो भिन्नों को जोड़ना सीखेंगे। पहले हम देखेंगे कि हर बराबर क्यों होने चाहिए।", [
+        { type: "TitleCard", argsJson: JSON.stringify({ title: "भिन्नों को जोड़ना", subtitle: "CBSE कक्षा 7" }) },
+      ]),
+      scene("याद रखें", "हर बराबर करो, फिर अंश जोड़ो। यही नियम हमेशा काम करता है।", [
+        { type: "TextBlock", argsJson: JSON.stringify({ text: "हर बराबर करो, फिर अंश जोड़ो।" }) },
+      ]),
+    ],
+  };
+}
+
 export function makeFakeLlm(): FakeLlm & { calls: Record<string, number> } {
   const calls: Record<string, number> = {};
   const fake = (async (req) => {
@@ -50,7 +69,7 @@ export function makeFakeLlm(): FakeLlm & { calls: Record<string, number> } {
           goals: ["Add two fractions with different denominators"], mustCover: ["common denominator"],
           misconceptions: ["adding the denominators"], needsResearch: false,
           notes: p.includes("FAIL_PLAN") ? "FAIL_PLAN" : "",
-          questions: p.includes("ANSWERS TO EARLIER QUESTIONS")
+          questions: p.includes("ANSWERS TO EARLIER QUESTIONS") || p.includes("LANGUAGE: Hindi")
             ? []
             : [{ id: "q1", question: "Should the example use pizzas or chocolate bars?", options: ["Pizza", "Chocolate"] }],
         };
@@ -58,6 +77,7 @@ export function makeFakeLlm(): FakeLlm & { calls: Record<string, number> } {
       }
       case "plan": {
         if (p.includes("FAIL_PLAN")) throw new Error("fake: planning failed on purpose");
+        if (p.includes("LANGUAGE: Hindi")) return hindiPlan();
         const plan: Plan = {
           title: "Adding fractions", summary: "Why denominators must match, then a worked example.", style: "Fractions in BLUE.",
           qaFinal: true,

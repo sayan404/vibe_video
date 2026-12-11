@@ -104,10 +104,23 @@ Open **Studio** (`/studio`), describe the lesson, pick board, class, subject, le
 5. Scenes are joined, captions burned in, optional final review, done. **Change something**
    afterwards and only the affected scenes are rebuilt.
 
+Each video can be in **English, Hindi or Bengali**: the narration, captions and on-screen text
+use that language (formulas stay in standard notation). Hindi and Bengali are voiced by Sarvam
+Bulbul (`SARVAM_API_KEY`). Narration is voiced sentence by sentence, so captions change exactly
+when each sentence starts and the scene's animations are timed to the sentences. After delivery,
+**Record my voice** on a scene replaces its narration with your recording (only that scene is
+rendered again; no AI cost).
+
 While a video builds, the page updates live (server-sent events) and you can close the tab.
 The finished video has a **Download** button (short-lived signed link) and **Share** (a public,
 revocable `/s/<token>` page). Emails are sent only when a video is ready or failed; until login
 exists they are written to `runs/_outbox/*.eml` (see `.env.example` for Gmail SMTP and Cloudflare R2).
+
+**Login:** sign in with Google (Better Auth; see `.env.example` for `BETTER_AUTH_*` and
+`GOOGLE_CLIENT_*`). Each run belongs to the account that made it. Until payments exist, each
+account gets `VV_FREE_VIDEOS` free videos (default 2). Accounts in `VV_ADMIN_EMAILS` see every
+run, including runs made before login, and are the only ones who can use the legacy pipeline.
+Video emails go to the owner's Google address once SMTP is configured.
 
 Older runs keep the legacy phase pipeline below.
 

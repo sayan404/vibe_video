@@ -586,12 +586,17 @@ async function promoteReady(c: pg.PoolClient, runId: string, actor: Actor): Prom
 }
 
 /** Creates a planned run with its first steps scheduled. */
-export async function insertPlannedRun(runId: string, input: unknown, patch: GraphPatch, actor: Actor = "api"): Promise<void> {
+export async function insertPlannedRun(
+  runId: string, input: unknown, patch: GraphPatch, actor: Actor = "api",
+  owner: { userId: string | null; check?: (c: pg.PoolClient) => Promise<void> } = { userId: null }
+): Promise<void> {
   await withTx(async (c) => {
+    // e.g. the free allowance, checked under the same transaction as the insert
+    if (owner.check) await owner.check(c);
     await c.query(
-      `INSERT INTO runs (run_id, input, kind, stage, status, activated_at)
-       VALUES ($1, $2, 'planned', $3, 'active', now())`,
-      [runId, JSON.stringify(input), patch.stage ?? "UNDERSTANDING"]
+      `INSERT INTO runs (run_id, input, kind, stage, status, activated_at, user_id)
+       VALUES ($1, $2, 'planned', $3, 'active', now(), $4)`,
+      [runId, JSON.stringify(input), patch.stage ?? "UNDERSTANDING", owner.userId]
     );
     await appendEvent(c, runId, "run_created", actor, null, { kind: "planned" });
     await applyGraphPatch(c, runId, patch, actor);

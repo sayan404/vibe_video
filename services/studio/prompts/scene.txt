@@ -7,6 +7,7 @@ SCENE {{sceneId}} ({{position}}), route {{route}}
 - Goal: {{goal}}
 - Narration (spoken while the scene plays, {{seconds}} s in total):
   "{{narration}}"
+{{beats}}
 - What the viewer sees: {{visual}}
 - Suggested components: {{components}}
 - Caption bar (key point, optional): {{caption}}

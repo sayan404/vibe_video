@@ -5,6 +5,7 @@ import {
 } from "../../../../../../../services/studio/runs";
 import { createShareLink, revokeShareLinks } from "../../../../../../../services/delivery/videos";
 import { errorResponse } from "../../../_lib/errors";
+import { requireRunAccess } from "../../../_lib/viewer";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,6 +20,7 @@ const Text = z.object({ text: z.string().max(2000) });
 export async function POST(req: Request, { params }: { params: Promise<{ runId: string; action: string }> }) {
   try {
     const { runId, action } = await params;
+    const viewer = await requireRunAccess(req, runId);
     const body = await req.json().catch(() => ({}));
     switch (action) {
       case "answer":
@@ -30,7 +32,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ runId: 
         await regeneratePlan(runId, Text.parse(body).text);
         return NextResponse.json({ ok: true });
       case "approve":
-        await approvePlan(runId);
+        await approvePlan(runId, viewer);
         return NextResponse.json({ ok: true });
       case "cancel":
         await stopRun(runId, "CANCELLED");

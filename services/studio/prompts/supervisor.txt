@@ -23,6 +23,8 @@ VIDEO
 ROUTES
 {{routes}}
 
+{{languageRule}} Any narration, title or text you write follows this.
+
 ALLOWED ACTIONS NOW: {{allowed}}
 - reroute_scene: rebuild with another route (fill `route`; for scene.template fill `changes`
   with the 1-2 components and their arguments as JSON, e.g.

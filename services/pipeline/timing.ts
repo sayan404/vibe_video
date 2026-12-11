@@ -26,7 +26,8 @@ export const MIN_FRAME_SECONDS = 3;
 export const BUDGET_TOLERANCE = 1.15;
 
 export function wordCount(text: string): number {
-  const words = text.trim().match(/[\p{L}\p{N}][\p{L}\p{N}'’.,%-]*/gu);
+  // \p{M}: Devanagari / Bengali vowel signs and viramas are marks, not letters.
+  const words = text.trim().match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}'’.,%-]*/gu);
   return words ? words.length : 0;
 }
 

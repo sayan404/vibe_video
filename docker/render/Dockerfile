@@ -24,7 +24,7 @@ RUN apt-get update \
       libcairo2-dev libpango1.0-dev pkg-config build-essential \
       texlive-latex-base texlive-latex-recommended texlive-latex-extra \
       texlive-fonts-recommended dvisvgm \
-      fonts-dejavu-core fontconfig \
+      fonts-dejavu-core fonts-noto-core fontconfig \
  && pip install manim==0.19.0 \
  && apt-get purge -y build-essential pkg-config \
  && apt-get autoremove -y \

@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const envFile = path.join(repoRoot, "apps", "web", ".env");
 if (existsSync(envFile)) process.loadEnvFile(envFile);
-process.env.VV_TTS = "off";
+// A fake voice (a tone as long as each sentence): only the narrated Hindi run uses it.
+process.env.VV_TTS = "fake";
 process.env.VV_FINAL_QUALITY = process.env.VV_FINAL_QUALITY ?? "low";
 
 const { setFakeLlm } = await import("../llm/claude.js");
@@ -173,6 +174,49 @@ try {
     await new Promise((r) => setTimeout(r, 500));
   }
   check(failMail?.kind === "video_failed" && failMail.status === "written", "\"video failed\" email written");
+
+  // ---- milestone 7: a Hindi video voiced sentence by sentence, then the user's own voice ----
+  const hiRun = await runs.createPlannedRun({
+    request: "भिन्नों को जोड़ना समझाइए", seconds: 30, curriculum: { board: "CBSE", classLevel: 7, subject: "math" },
+    voice: true, language: "hi", fakeAi: true,
+  });
+  console.log(`[e2e] Hindi run ${hiRun}`);
+  await waitFor(hiRun, ["AWAITING_APPROVAL"]);
+  await runs.approvePlan(hiRun);
+  let hv = await waitFor(hiRun, ["COMPLETED"]);
+  const hiScenes = (await getPool().query<{ scene_id: string; narration_beats: Array<{ start: number; end: number; text: string }> | null; voice_source: string | null; audio_seconds: number | null }>(
+    "SELECT scene_id, narration_beats, voice_source, audio_seconds FROM scenes WHERE run_id = $1 ORDER BY scene_id, version", [hiRun])).rows;
+  check(hiScenes.length === 2 && hiScenes.every((s) => s.voice_source === "tts" && s.narration_beats?.length === 2),
+    "each Hindi scene voiced as two timed sentences");
+  const b = hiScenes[0]?.narration_beats ?? [];
+  check(b.length === 2 && b[1]!.start > b[0]!.end && Math.abs(b[1]!.start - b[0]!.end - 0.25) < 0.05,
+    `second sentence starts after the first plus the pause (${JSON.stringify(b.map((x) => [x.start, x.end]))})`);
+  const srt = await readFile(path.join(repoRoot, "runs", hiRun, "deliveries", "r0", "captions.srt"), "utf-8").catch(() => "");
+  check(/[ऀ-ॿ]/.test(srt) && (srt.match(/-->/g) ?? []).length >= 4, "Hindi captions, one or more cues per sentence");
+  const secondCue = /\n2\n(\d\d):(\d\d):(\d\d),(\d\d\d) -->/.exec(srt);
+  const cueStart = secondCue ? Number(secondCue[3]) + Number(secondCue[4]) / 1000 : -1;
+  check(Math.abs(cueStart - b[1]!.start) < 0.05, `second caption starts with the second sentence (${cueStart} s)`);
+  const { grabFrame } = await import("../utils/videoFrames.js");
+  const hiFrame = await grabFrame(path.join(repoRoot, "runs", hiRun, "deliveries", "r0", "final.mp4"), 2.5).catch(() => "(none)");
+  console.log(`[e2e] Hindi frame for a visual check: ${hiFrame}`);
+
+  // The user's own voice on scene 1: a 3 s recording replaces the narration of that scene only.
+  const { toneWav } = await import("../voice/narration.js");
+  await runs.useRecordedVoice(hiRun, "s1", { bytes: toneWav(3, 48000), type: "audio/wav" });
+  let refusedSecond = false;
+  await runs.useRecordedVoice(hiRun, "s2", { bytes: toneWav(2, 48000), type: "audio/wav" }).catch(() => { refusedSecond = true; });
+  check(refusedSecond, "a second recording waits until the video has been updated");
+  hv = await waitFor(hiRun, ["COMPLETED"]);
+  const s1 = hv.scenes.find((s) => s.sceneId === "s1");
+  check(s1?.voice === "user" && s1.version === 2, "scene 1 now uses the recording");
+  check(hv.scenes.find((s) => s.sceneId === "s2")?.version === 1, "scene 2 was not touched");
+  check(hv.videoRound === 1, "the updated video is delivered as a new version");
+  const s1Clip = (await getPool().query<{ clip_seconds: number }>(
+    "SELECT clip_seconds FROM scenes WHERE run_id = $1 AND scene_id = 's1' AND version = 2", [hiRun])).rows[0]?.clip_seconds ?? 0;
+  check(Math.abs(s1Clip - 4) < 0.3, `scene 1 is as long as the recording plus a breath (${s1Clip} s)`);
+  await runs.useRecordedVoice(hiRun, "s2", { bytes: Buffer.from("not audio at all, just text padding".repeat(40)), type: "text/plain" })
+    .then(() => check(false, "non-audio upload refused"), () => check(true, "non-audio upload refused"));
+  await removeSessionSandbox(path.join(repoRoot, "runs", hiRun)).catch(() => undefined);
   console.log(`[e2e] fake AI calls: ${JSON.stringify(fake.calls)}`);
   console.log(`[e2e] ${((Date.now() - started) / 1000).toFixed(0)} s, ${failures.length} failure(s)`);
 } catch (e) {
