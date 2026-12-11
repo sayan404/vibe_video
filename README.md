@@ -104,6 +104,11 @@ Open **Studio** (`/studio`), describe the lesson, pick board, class, subject, le
 5. Scenes are joined, captions burned in, optional final review, done. **Change something**
    afterwards and only the affected scenes are rebuilt.
 
+While a video builds, the page updates live (server-sent events) and you can close the tab.
+The finished video has a **Download** button (short-lived signed link) and **Share** (a public,
+revocable `/s/<token>` page). Emails are sent only when a video is ready or failed; until login
+exists they are written to `runs/_outbox/*.eml` (see `.env.example` for Gmail SMTP and Cloudflare R2).
+
 Older runs keep the legacy phase pipeline below.
 
 ### Generating a Video (legacy pipeline)

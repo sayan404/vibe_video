@@ -48,7 +48,8 @@ export function makeFakeLlm(): FakeLlm & { calls: Record<string, number> } {
         const brief: Brief = {
           title: "Adding fractions", topic: "Adding fractions with unlike denominators",
           goals: ["Add two fractions with different denominators"], mustCover: ["common denominator"],
-          misconceptions: ["adding the denominators"], needsResearch: false, notes: "",
+          misconceptions: ["adding the denominators"], needsResearch: false,
+          notes: p.includes("FAIL_PLAN") ? "FAIL_PLAN" : "",
           questions: p.includes("ANSWERS TO EARLIER QUESTIONS")
             ? []
             : [{ id: "q1", question: "Should the example use pizzas or chocolate bars?", options: ["Pizza", "Chocolate"] }],
@@ -56,6 +57,7 @@ export function makeFakeLlm(): FakeLlm & { calls: Record<string, number> } {
         return brief;
       }
       case "plan": {
+        if (p.includes("FAIL_PLAN")) throw new Error("fake: planning failed on purpose");
         const plan: Plan = {
           title: "Adding fractions", summary: "Why denominators must match, then a worked example.", style: "Fractions in BLUE.",
           qaFinal: true,

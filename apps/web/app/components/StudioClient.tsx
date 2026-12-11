@@ -5,8 +5,8 @@ import { useRouter } from "next/navigation";
 import { BOARDS, type Curriculum } from "./RunClient";
 
 /**
- * Planned runs (milestone 5): ask -> plan -> review -> build scene by scene -> deliver
- * -> refine. Progress is polled every 2.5 s (live updates arrive in milestone 6).
+ * Planned runs: ask -> plan -> review -> build scene by scene -> deliver -> refine.
+ * Progress arrives live (server-sent events); if that is not possible the page polls.
  */
 
 type Board = Curriculum["board"];
@@ -222,6 +222,9 @@ interface View {
   usage: { usd: number; inr?: number };
   budgetUsd: number;
   hasVideo: boolean;
+  video: { play: string; download: string; expiresAt: string } | null;
+  videoRound: number | null;
+  share: { token: string; round: number; createdAt: string; views: number } | null;
   review: { score: number; findings: string[] } | null;
 }
 
@@ -229,6 +232,7 @@ export function StudioRunView({ runId }: { runId: string }) {
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
+  const [live, setLive] = useState<"connecting" | "live" | "polling">("connecting");
 
   const load = useCallback(async () => {
     try {
@@ -242,16 +246,39 @@ export function StudioRunView({ runId }: { runId: string }) {
     }
   }, [runId]);
 
+  // Live updates: the server pushes the whole view after every change.
   useEffect(() => {
-    void load();
-  }, [load, tick]);
+    if (typeof EventSource === "undefined") {
+      setLive("polling");
+      return;
+    }
+    const es = new EventSource(`/api/studio/${runId}/events`);
+    es.addEventListener("view", (e) => {
+      setView(JSON.parse((e as MessageEvent).data));
+      setError(null);
+      setLive("live");
+    });
+    es.addEventListener("fallback", () => {
+      es.close();
+      setLive("polling");
+    });
+    es.onerror = () => {
+      // The browser reconnects by itself; if it gave up, poll instead.
+      if (es.readyState === EventSource.CLOSED) setLive("polling");
+    };
+    return () => es.close();
+  }, [runId]);
+
+  useEffect(() => {
+    if (live !== "live") void load();
+  }, [load, tick, live]);
 
   const waiting = view && ["UNDERSTANDING", "PLANNING", "BUILDING", "DELIVERING"].includes(view.stage ?? "");
   useEffect(() => {
-    if (!waiting) return;
-    const t = setInterval(() => setTick((x) => x + 1), 2500);
+    if (!waiting || live === "live") return;
+    const t = setInterval(() => setTick((x) => x + 1), 5000);
     return () => clearInterval(t);
-  }, [waiting]);
+  }, [waiting, live]);
 
   const act = useCallback(async (action: string, body: unknown = {}) => {
     await post(`/api/studio/${runId}/${action}`, body);
@@ -276,7 +303,7 @@ export function StudioRunView({ runId }: { runId: string }) {
         </div>
         <div style={{ color: C.soft, fontSize: 13, marginTop: 12 }}>
           AI cost so far ${view.usage.usd.toFixed(2)} (cap ${view.budgetUsd.toFixed(2)})
-          {waiting && <span> · updating...</span>}
+          {waiting && <span> · {live === "live" ? "live" : "updating every few seconds"}</span>}
         </div>
         {error && <div style={{ color: C.bad, fontSize: 13, marginTop: 8 }}>{error}</div>}
       </header>
@@ -288,7 +315,12 @@ export function StudioRunView({ runId }: { runId: string }) {
       )}
       {view.stage === "NEEDS_INPUT" && view.questions && <Questions view={view} act={act} />}
       {view.stage === "AWAITING_APPROVAL" && view.plan && <PlanReview key={view.plan.version} view={view} act={act} />}
-      {view.hasVideo && <FinalVideo view={view} />}
+      {(view.stage === "BUILDING" || view.stage === "DELIVERING") && (
+        <div className="glass" style={{ ...card, padding: 16, color: C.soft, fontSize: 14 }}>
+          You can close this tab: the video keeps building, and this page shows where it got to when you come back.
+        </div>
+      )}
+      {view.hasVideo && view.video && <FinalVideo view={view} act={act} />}
       {view.scenes.length > 0 && <SceneGrid view={view} />}
       {view.stage === "COMPLETED" && <Refine act={act} />}
       {(view.stage === "BUILDING" || view.stage === "DELIVERING") && (
@@ -480,15 +512,58 @@ function SceneGrid({ view }: { view: View }) {
   );
 }
 
-function FinalVideo({ view }: { view: View }) {
-  const stamp = view.events.filter((e) => e.kind === "assembled").at(-1)?.seq ?? "0";
+function FinalVideo({ view, act }: { view: View; act: (a: string, b?: unknown) => Promise<void> }) {
+  // Signed links change with every update; keep the player's source until the video
+  // itself changes (a refinement) or its link stops working.
+  const [src, setSrc] = useState(view.video!.play);
+  const [round, setRound] = useState(view.videoRound);
+  useEffect(() => {
+    if (view.videoRound !== round) {
+      setRound(view.videoRound);
+      setSrc(view.video!.play);
+    }
+  }, [view.videoRound, view.video, round]);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const shareUrl = view.share && typeof window !== "undefined" ? `${window.location.origin}/s/${view.share.token}` : null;
+  const outdated = view.share && view.videoRound !== null && view.share.round !== view.videoRound;
+  const run = async (action: string) => {
+    setBusy(true);
+    try {
+      await act(action);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <section className="glass" style={{ ...card, display: "grid", gap: 12 }}>
       <div className="brand" style={{ fontWeight: 800, fontSize: "1.2rem" }}>Your video</div>
-      <video key={stamp} controls style={{ width: "100%", borderRadius: 12, background: "#000" }} src={`/api/runs/${view.runId}/video?v=${stamp}`} />
-      <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
-        <a href={`/api/runs/${view.runId}/video?v=${stamp}`} download={`${view.plan?.plan.title ?? "video"}.mp4`} style={{ color: "#fff", fontSize: 14 }}>Download MP4</a>
+      <video key={round ?? 0} controls style={{ width: "100%", borderRadius: 12, background: "#000" }} src={src}
+        onError={() => { if (view.video && view.video.play !== src) setSrc(view.video.play); }} />
+      <div style={{ display: "flex", gap: 16, alignItems: "center", flexWrap: "wrap" }}>
+        <a href={view.video!.download} style={{ color: "#fff", fontSize: 14, fontWeight: 700 }}>Download MP4</a>
         {view.review && <span style={{ color: C.soft, fontSize: 13 }}>Final review {view.review.score}/5{view.review.findings.length ? `: ${view.review.findings.slice(0, 2).join("; ")}` : ""}</span>}
+      </div>
+      <div style={{ display: "grid", gap: 8, borderTop: `1px solid ${C.border}`, paddingTop: 12 }}>
+        <span style={label}>Share</span>
+        {shareUrl ? (
+          <>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <input readOnly style={{ ...input, flex: 1, minWidth: 260 }} value={shareUrl} onFocus={(e) => e.target.select()} />
+              <Button onClick={async () => { await navigator.clipboard.writeText(shareUrl); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
+                {copied ? "Copied" : "Copy"}
+              </Button>
+              <Button kind="danger" disabled={busy} onClick={() => void run("unshare")}>Turn off link</Button>
+            </div>
+            <div style={{ color: C.soft, fontSize: 12 }}>
+              Anyone with the link can watch (no sign-in). Viewed {view.share!.views} time{view.share!.views === 1 ? "" : "s"}.
+              {outdated && <> The link shows an earlier version. <a href="#" onClick={(e) => { e.preventDefault(); void run("share"); }} style={{ color: "#fff" }}>Share the latest</a></>}
+            </div>
+          </>
+        ) : (
+          <div><Button disabled={busy} onClick={() => void run("share")}>{busy ? "Creating..." : "Create share link"}</Button></div>
+        )}
       </div>
     </section>
   );

@@ -8,6 +8,7 @@ import {
   type NodeRow, type RunStage,
 } from "../orchestrator/store.js";
 import { getPool } from "../db/pool.js";
+import { activeShareLink, videoLinks, type ShareLink, type VideoLinks } from "../delivery/videos.js";
 import { compileBuild, node, parseStepId } from "./compiler.js";
 import { PlannedRunInputSchema, runBudgetUsd, type PlannedRunInput } from "./context.js";
 import {
@@ -200,6 +201,11 @@ export interface PlannedRunView {
   usage: UsageSummary;
   budgetUsd: number;
   hasVideo: boolean;
+  /** Signed play / download links of the latest video (expire after an hour). */
+  video: VideoLinks | null;
+  /** Round of the video the links point at (changes when a refinement is delivered). */
+  videoRound: number | null;
+  share: ShareLink | null;
   review: unknown;
 }
 
@@ -265,6 +271,11 @@ export async function getPlannedRunView(runId: string): Promise<PlannedRunView> 
       versions: versionCount.get(s.scene_id) ?? 1,
     }));
 
+  // Latest round whose video was delivered (deliver.rN succeeded).
+  const deliveredRounds = nodes
+    .filter((x) => x.route === "deliver" && x.status === "succeeded")
+    .map((x) => parseStepId(x.node_id).round ?? 0);
+  const delivered = deliveredRounds.length ? Math.max(...deliveredRounds) : null;
   const openQuestions = run.stage === "NEEDS_INPUT" ? questions.filter((q) => !q.answers).at(-1) : undefined;
   const reviewPath = (run.artifacts as Record<string, string | undefined>)?.critiqueJson;
   const review = reviewPath ? await readFile(reviewPath, "utf-8").then(JSON.parse).catch(() => null) : null;
@@ -290,8 +301,10 @@ export async function getPlannedRunView(runId: string): Promise<PlannedRunView> 
     events: events.slice(-80).map((e) => ({ seq: String(e.seq), at: new Date(e.at).toISOString(), kind: e.kind, nodeId: e.node_id, data: e.data })),
     usage,
     budgetUsd: runBudgetUsd(),
-    hasVideo: Boolean((run.artifacts as Record<string, unknown>)?.renderedVideoPath) &&
-      nodes.some((x) => x.route === "assemble" && x.status === "succeeded"),
+    hasVideo: delivered !== null,
+    video: delivered !== null ? await videoLinks(runId, latestPlan?.plan.title ?? "video", delivered).catch(() => null) : null,
+    videoRound: delivered,
+    share: await activeShareLink(runId),
     review,
   };
 }

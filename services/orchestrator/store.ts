@@ -94,6 +94,24 @@ export interface GraphPatch {
   stage?: RunStage;
   /** Extra history events (kind, data). */
   events?: Array<{ kind: string; nodeId?: string | null; data?: Record<string, unknown> }>;
+  /** Emails to send, written to the outbox in the same transaction (deduplicated by key). */
+  notify?: Array<{ kind: NotificationKind; key: string; data?: Record<string, unknown> }>;
+}
+
+export type NotificationKind = "video_ready" | "video_failed";
+
+/** Live progress: every history event is announced on this channel as "<runId>:<seq>". */
+export const RUN_EVENTS_CHANNEL = "vv_run_events";
+
+/** Writes an email to the outbox (once per dedupe key); the notifier sends it after commit. */
+export async function enqueueNotification(
+  db: Db, runId: string, kind: NotificationKind, key: string, payload: Record<string, unknown> = {}
+): Promise<void> {
+  await db.query(
+    `INSERT INTO notification_outbox (run_id, kind, dedupe_key, payload) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (dedupe_key) DO NOTHING`,
+    [runId, kind, `${runId}:${key}`, JSON.stringify(payload)]
+  );
 }
 
 /** Identifies one claimed attempt of a step. Stale attempts can't change anything. */
@@ -121,8 +139,12 @@ export async function appendEvent(
   nodeId: string | null = null,
   data: Record<string, unknown> = {}
 ): Promise<void> {
+  // The notification is delivered when the transaction commits (never for a rollback).
   await db.query(
-    "INSERT INTO graph_events (run_id, kind, node_id, actor, data) VALUES ($1, $2, $3, $4, $5)",
+    `WITH e AS (
+       INSERT INTO graph_events (run_id, kind, node_id, actor, data) VALUES ($1, $2, $3, $4, $5) RETURNING seq
+     )
+     SELECT pg_notify('${RUN_EVENTS_CHANNEL}', $1::text || ':' || e.seq) FROM e`,
     [runId, kind, nodeId, actor, JSON.stringify(data)]
   );
 }
@@ -539,6 +561,7 @@ export async function applyGraphPatch(c: pg.PoolClient, runId: string, patch: Gr
     await appendEvent(c, runId, "stage_changed", actor, null, { stage: patch.stage });
   }
   for (const e of patch.events ?? []) await appendEvent(c, runId, e.kind, actor, e.nodeId ?? null, e.data ?? {});
+  for (const n of patch.notify ?? []) await enqueueNotification(c, runId, n.kind, n.key, n.data ?? {});
 }
 
 /**
@@ -674,9 +697,24 @@ async function recomputeRunStatus(c: pg.PoolClient, runId: string, actor: Actor)
        WHERE run_id = $1 AND kind = 'planned' AND (stage IS NULL OR stage <> ALL($2::text[]))`,
       [runId, TERMINAL_STAGES]
     );
-    if (failed.rowCount) await appendEvent(c, runId, "stage_changed", actor, null, { stage: "FAILED" });
+    if (failed.rowCount) {
+      await appendEvent(c, runId, "stage_changed", actor, null, { stage: "FAILED" });
+      await notifyFailure(c, runId);
+    }
   }
   return status;
+}
+
+/** "Video failed" email for a planned run that just reached FAILED (once per failure). */
+async function notifyFailure(c: Db, runId: string): Promise<void> {
+  const { rows } = await c.query<{ n: number; error: string | null }>(
+    `SELECT (SELECT count(*)::int FROM graph_events WHERE run_id = $1 AND kind = 'stage_changed' AND data->>'stage' = 'FAILED') AS n,
+            (SELECT last_error FROM nodes WHERE run_id = $1 AND status = 'failed' ORDER BY finished_at DESC NULLS LAST LIMIT 1) AS error`,
+    [runId]
+  );
+  await enqueueNotification(c, runId, "video_failed", `failed:${rows[0]?.n ?? 0}`, {
+    error: (rows[0]?.error ?? "").slice(0, 500),
+  });
 }
 
 // ---- watchdog ------------------------------------------------------------------
@@ -754,6 +792,7 @@ export async function sweep(opts: { nodeMaxRuntimeMs: number; stallMs: number })
            WHERE run_id = $1`,
           [r.run_id]
         );
+        if ((await runKind(c, r.run_id)) === "planned") await notifyFailure(c, r.run_id);
         await appendEvent(c, r.run_id, "run_stalled", "watchdog", null, { stallMs: opts.stallMs });
       }
       result.stalled = stalled.rowCount ?? 0;

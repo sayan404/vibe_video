@@ -820,6 +820,14 @@ Total: about 7-8 weeks for one developer. Milestones 1-4 are done. Milestone 5 i
 uses frames of the final render), questions only at intake, no credit reservation yet (estimates
 only), `scene.code` and `scene.3d` for everyone, and `qa.final` optional.
 
+Milestone 6 is built with these decisions: emails **only** on "video ready" and "video failed"
+(no plan-ready or question emails); the recipient is the run owner's address from the users
+table, so until login (milestone 8) every email is written to `runs/_outbox/*.eml`; Gmail SMTP is
+used once `SMTP_USER` / `SMTP_APP_PASSWORD` are set and a recipient exists; R2 is used when its
+four env vars are set (otherwise local disk with HMAC-signed links); share links are public,
+revocable pages at `/s/<token>`; live progress is SSE fed by Postgres `LISTEN vv_run_events`, with
+polling as the fallback. Until login, everyone can download and share.
+
 ## 11. Still open
 
 1. **Final pack prices.** Standard packs are seeded (section 4.1) and editable from the admin page. The first video cost 172 credits, so re-measure with the milestone 4 eval (`npm run eval -- --yes`) and then set them.

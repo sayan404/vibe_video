@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   answerQuestions, approvePlan, refineRun, regeneratePlan, savePlanEdits, stopRun,
 } from "../../../../../../../services/studio/runs";
+import { createShareLink, revokeShareLinks } from "../../../../../../../services/delivery/videos";
 import { errorResponse } from "../../../_lib/errors";
 
 export const runtime = "nodejs";
@@ -13,7 +14,7 @@ const Text = z.object({ text: z.string().max(2000) });
 
 /**
  * Actions on a planned run: answer | plan (save edits) | regenerate | approve |
- * cancel | discard | refine. Each checks the run's stage and answers 409 otherwise.
+ * cancel | discard | refine | share | unshare. Each checks the run's stage and answers 409 otherwise.
  */
 export async function POST(req: Request, { params }: { params: Promise<{ runId: string; action: string }> }) {
   try {
@@ -40,6 +41,10 @@ export async function POST(req: Request, { params }: { params: Promise<{ runId: 
       case "refine":
         await refineRun(runId, Text.parse(body).text);
         return NextResponse.json({ ok: true });
+      case "share":
+        return NextResponse.json({ share: await createShareLink(runId) });
+      case "unshare":
+        return NextResponse.json({ revoked: await revokeShareLinks(runId) });
       default:
         return NextResponse.json({ error: `Unknown action ${action}` }, { status: 404 });
     }

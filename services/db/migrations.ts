@@ -176,6 +176,46 @@ const MIGRATIONS: Migration[] = [
       END $$;
     `,
   },
+  {
+    version: 3,
+    name: "async UX: notification outbox, share links, run owner",
+    sql: `
+      -- Owner of a run (set by login, milestone 8). Emails go to the owner's address.
+      ALTER TABLE runs ADD COLUMN user_id text;
+
+      -- Transactional outbox: a row is written in the same transaction as the state
+      -- change it reports, then sent (or written to a file) by the notifier.
+      CREATE TABLE notification_outbox (
+        id           bigserial PRIMARY KEY,
+        run_id       uuid NOT NULL REFERENCES runs (run_id) ON DELETE CASCADE,
+        kind         text NOT NULL CHECK (kind IN ('video_ready', 'video_failed')),
+        dedupe_key   text NOT NULL UNIQUE,
+        payload      jsonb NOT NULL DEFAULT '{}'::jsonb,
+        status       text NOT NULL DEFAULT 'pending'
+                     CHECK (status IN ('pending', 'sending', 'sent', 'written', 'failed')),
+        attempts     int NOT NULL DEFAULT 0,
+        available_at timestamptz NOT NULL DEFAULT now(),
+        lease_until  timestamptz,
+        recipient    text,
+        last_error   text,
+        created_at   timestamptz NOT NULL DEFAULT now(),
+        sent_at      timestamptz
+      );
+      CREATE INDEX outbox_pending_idx ON notification_outbox (available_at) WHERE status IN ('pending', 'sending');
+
+      -- Revocable public links to a delivered video.
+      CREATE TABLE share_links (
+        token          text PRIMARY KEY,
+        run_id         uuid NOT NULL REFERENCES runs (run_id) ON DELETE CASCADE,
+        round          int NOT NULL,
+        created_at     timestamptz NOT NULL DEFAULT now(),
+        revoked_at     timestamptz,
+        views          int NOT NULL DEFAULT 0,
+        last_viewed_at timestamptz
+      );
+      CREATE INDEX share_links_run_idx ON share_links (run_id);
+    `,
+  },
 ];
 
 const MIGRATION_LOCK = 727_274_001;

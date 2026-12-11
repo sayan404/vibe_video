@@ -3,6 +3,7 @@ import { ZodError } from "zod";
 import { RunBusyError, RunNotFoundError } from "../../../../../services/pipeline/export";
 import { DatabaseNotConfiguredError } from "../../../../../services/db/pool";
 import { StageError } from "../../../../../services/studio/runs";
+import { NothingToShareError } from "../../../../../services/delivery/videos";
 
 /** Maps pipeline errors to HTTP responses. Folders starting with "_" are not routes. */
 export function errorResponse(error: unknown, context: string): NextResponse {
@@ -10,6 +11,9 @@ export function errorResponse(error: unknown, context: string): NextResponse {
     return NextResponse.json({ error: error.message }, { status: 404 });
   }
   if (error instanceof RunBusyError) {
+    return NextResponse.json({ error: error.message }, { status: 409 });
+  }
+  if (error instanceof NothingToShareError) {
     return NextResponse.json({ error: error.message }, { status: 409 });
   }
   if (error instanceof StageError) {

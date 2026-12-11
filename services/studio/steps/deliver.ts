@@ -1,6 +1,7 @@
 import { copyFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { publishVideo } from "../../delivery/videos.js";
 import { generateJson } from "../../llm/claude.js";
 import { mergeArtifacts, type ClaimedNode, type GraphPatch } from "../../orchestrator/store.js";
 import { buildCaptionCues, burnCaptionsArgs, toSrt } from "../../pipeline/captions.js";
@@ -100,10 +101,15 @@ export async function qaFinalStep(n: ClaimedNode): Promise<void> {
   await mergeArtifacts(n.runId, { critiqueJson: slash(p) });
 }
 
+/** Stores the video (R2 when configured) and finishes; the email goes out with the same commit. */
 export async function deliverStep(n: ClaimedNode): Promise<GraphPatch> {
   const round = Number(n.input.round ?? 0);
+  const final = path.join(deliveryDir(n.runId, round), "final.mp4");
+  const stored = await publishVideo(n.runId, round, final);
+  const seconds = await probeDurationSeconds(final).catch(() => undefined);
   return {
     stage: "COMPLETED",
-    events: [{ kind: "delivered", nodeId: n.nodeId, data: { round, video: slash(path.join(deliveryDir(n.runId, round), "final.mp4")) } }],
+    events: [{ kind: "delivered", nodeId: n.nodeId, data: { round, storage: stored.backend, seconds } }],
+    notify: [{ kind: "video_ready", key: `ready:r${round}`, data: { round, seconds } }],
   };
 }

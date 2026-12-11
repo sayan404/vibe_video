@@ -13,6 +13,11 @@ export async function startPipelineWorker(overrides: Partial<WorkerOptions> = {}
     // Legacy runs (fixed phase chain) and planned runs (milestone 5) share the queue.
     const worker = new PipelineWorker({ handlers: { ...PIPELINE_HANDLERS, ...STUDIO_HANDLERS }, ...overrides });
     worker.start();
+    // Emails (video ready / failed) from the outbox, in the same process.
+    if (process.env.VV_NOTIFIER !== "0") {
+      const { startNotifier } = await import("../delivery/notifier.js");
+      startNotifier();
+    }
     return worker;
   })().catch((e) => {
     g.__vvPipelineWorker = undefined;

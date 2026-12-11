@@ -23,6 +23,12 @@ const runs = await import("./runs.js");
 const { probeDurationSeconds } = await import("../utils/videoFrames.js");
 const { closePool } = await import("../db/pool.js");
 const { removeSessionSandbox } = await import("../sandbox/runner.js");
+const { startNotifier } = await import("../delivery/notifier.js");
+const { subscribeRunEvents } = await import("../delivery/live.js");
+const { verifyToken } = await import("../delivery/signing.js");
+const videos = await import("../delivery/videos.js");
+const { getPool } = await import("../db/pool.js");
+const { readFile } = await import("node:fs/promises");
 
 const fake = makeFakeLlm();
 setFakeLlm(fake);
@@ -32,6 +38,7 @@ const worker = new PipelineWorker({
   concurrency: { llm: 3, render: 2, io: 2 }, perRunLimit: 6,
 });
 worker.start();
+const notifier = startNotifier(1000);
 
 const failures: string[] = [];
 function check(ok: boolean, what: string): void {
@@ -69,6 +76,8 @@ try {
   });
   createdRun = runId;
   console.log(`[e2e] run ${runId}`);
+  let liveEvents = 0;
+  const unsubscribe = await subscribeRunEvents(runId, () => liveEvents++, () => undefined);
 
   let v = await waitFor(runId, ["NEEDS_INPUT", "AWAITING_APPROVAL"]);
   check(v.stage === "NEEDS_INPUT" && v.questions?.questions.length === 1, "intake asks one question");
@@ -117,12 +126,60 @@ try {
   check(s4?.version === 2 && s4.title === "Recap: the rule", "refine rebuilt s4 only");
   check(v.scenes.filter((s) => s.sceneId !== "s4").every((s) => !v.steps.some((x) => x.id.startsWith(`build.${s.sceneId}.v${s.version + 1}`))), "other scenes reused");
   check(existsSync(path.join(repoRoot, "runs", runId, "deliveries", "r1", "final.mp4")), "round 1 delivered");
+
+  // ---- milestone 6: live events, emails, signed links, share links ----
+  unsubscribe();
+  check(liveEvents > 20, `live events received (${liveEvents})`);
+  check(v.video !== null && v.videoRound === 1, "view carries signed links to round 1");
+  if (v.video && v.video.play.startsWith("/api/media/")) {
+    const t = verifyToken<{ p: string }>(v.video.play.slice("/api/media/".length));
+    check(t?.p === `${runId}/deliveries/r1/final.mp4`, "play link signs the round 1 file");
+  }
+  const outbox = async () => (await getPool().query<{ kind: string; status: string; dedupe_key: string }>(
+    "SELECT kind, status, dedupe_key FROM notification_outbox WHERE run_id = $1 ORDER BY id", [runId])).rows;
+  for (let i = 0; i < 20 && (await outbox()).some((r) => r.status !== "written"); i++) await new Promise((r) => setTimeout(r, 500));
+  const mails = await outbox();
+  check(mails.length === 2 && mails.every((m) => m.kind === "video_ready" && m.status === "written"),
+    `two "video ready" emails written to files (first video + change): ${JSON.stringify(mails.map((m) => m.status))}`);
+  const eml = await readFile(path.join(repoRoot, "runs", "_outbox", `${(await getPool().query<{ id: string }>(
+    "SELECT id FROM notification_outbox WHERE run_id = $1 ORDER BY id LIMIT 1", [runId])).rows[0]!.id}-video_ready.eml`), "utf-8").catch(() => "");
+  check(/Subject: Your video is ready/.test(eml) && eml.includes(`/studio/${runId}`), "email file has subject and link");
+
+  const share = await videos.createShareLink(runId);
+  check(share.round === 1, "share link points at the latest video");
+  const opened = await videos.openShareLink(share.token);
+  check(opened?.runId === runId && Boolean(opened?.playUrl), "share page resolves");
+  await videos.revokeShareLinks(runId);
+  check((await videos.openShareLink(share.token)) === null, "revoked link stops working");
+
+  // A run that fails: planning throws, the run ends FAILED and a "video failed" email is queued.
+  const failRun = await runs.createPlannedRun({
+    request: "FAIL_PLAN please", seconds: 45, curriculum: { board: "CBSE", classLevel: 7, subject: "math" }, voice: false, fakeAi: true,
+  });
+  await runs.answerQuestions(failRun, { q1: "Pizza" }).catch(() => undefined);
+  const deadline = Date.now() + 120_000;
+  let fv = await runs.getPlannedRunView(failRun);
+  while (fv.stage !== "FAILED" && Date.now() < deadline) {
+    if (fv.stage === "NEEDS_INPUT") await runs.answerQuestions(failRun, { q1: "Pizza" });
+    await new Promise((r) => setTimeout(r, 1000));
+    fv = await runs.getPlannedRunView(failRun);
+  }
+  check(fv.stage === "FAILED", "failing run ends FAILED");
+  let failMail: { kind: string; status: string } | undefined;
+  for (let i = 0; i < 20; i++) {
+    failMail = (await getPool().query<{ kind: string; status: string }>(
+      "SELECT kind, status FROM notification_outbox WHERE run_id = $1", [failRun])).rows[0];
+    if (failMail?.status === "written") break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  check(failMail?.kind === "video_failed" && failMail.status === "written", "\"video failed\" email written");
   console.log(`[e2e] fake AI calls: ${JSON.stringify(fake.calls)}`);
   console.log(`[e2e] ${((Date.now() - started) / 1000).toFixed(0)} s, ${failures.length} failure(s)`);
 } catch (e) {
   failures.push(String(e));
   console.error(e);
 } finally {
+  notifier.stop();
   await worker.stop(10_000);
   if (createdRun) await removeSessionSandbox(path.join(repoRoot, "runs", createdRun)).catch(() => undefined);
   await closePool();
