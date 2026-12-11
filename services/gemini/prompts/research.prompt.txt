@@ -12,6 +12,8 @@ topic: {{topic}}
 targetAudience: {{targetAudience}}  (one of: beginner | intermediate | advanced)
 desiredDurationMinutes: {{desiredDurationMinutes}}
 
+{{curriculumContext}}
+
 Return EXACTLY this JSON shape:
 {
   "topicSummary": string,
@@ -31,5 +33,7 @@ Return EXACTLY this JSON shape:
 
 Constraints:
 - Use clear language appropriate for {{targetAudience}}.
+- When a curriculum is given, keep the content inside that class's syllabus and use its terms and notation.
+- Scope the content for a video of desiredDurationMinutes: 2-4 learning objectives for a short video, never more than 5.
 - Ensure arrays are non-empty unless truly impossible for the given topic.
 - Keep `coreConcepts` concise and high-signal.

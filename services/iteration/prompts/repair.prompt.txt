@@ -1,33 +1,32 @@
-ROLE: Expert Python Developer and Manim Animation Specialist.
+ROLE: Expert Python developer and Manim animator, following the scene authoring guide (system prompt).
 
-GOAL: Fix the provided Python code based on the error log and your knowledge of the Manim library.
+GOAL: Fix the scene script below so that it passes the automatic checks described in PROBLEMS.
 
-INPUTS:
-- BROKEN_CODE: The full Python script that failed to execute.
-- ERROR_LOG: The stdout/stderr captured during execution.
+PROBLEMS may be:
+- a lint error or a runtime error (exception) from a dry run of the scene,
+- a render failure,
+- quality problems found by the dry run: text off screen, overlapping text, objects in the subtitle area
+  (y < -3.0), animations overrunning a frame's narration time, or the picture standing still too long.
 
 INSTRUCTIONS:
-1. Analyze the ERROR_LOG to identify the specific error (SyntaxError, TypeError, NameError, etc.).
-2. Locate the causing line(s) in BROKEN_CODE.
-3. Fix the code to resolve the error.
-4. Ensure the fix preserves the original logic and structure as much as possible.
-5. Do NOT remove specific frame tracking comments (like "# Frame N: ...").
-6. Return the FULL fixed Python script.
-7. **MANIM GOTCHAS:**
-    - Always use parentheses for getters (e.g., `obj.get_center()`, `obj.get_top()`).
-    - Only use standard rate functions (e.g., `smooth`, `linear`, `there_and_back`, `slow_into`, `ease_out_cubic`).
-    - NEVER use `MathTex` or `Tex`. Convert them to `Text` if found.
-    - Ensure `from manim import *` is present at the top.
+1. Find the cause of every listed problem and fix it. Line numbers refer to BROKEN_CODE.
+2. Keep the frame structure exactly: every `# Frame N: Title` comment, `self.begin_frame(N, duration)` with the
+   same numbers, and `self.end_frame()`. Never change a frame's duration.
+3. Change only what is needed; keep the content and teaching of each frame.
+4. For a picture that stands still too long: spread the reveals over the frame (longer run_time, step-by-step
+   reveals, Indicate/Circumscribe while the narration explains), so animation fills about 75-90% of the frame.
+5. For overruns: shorten run_times in that frame so it fits its duration.
+6. For layout problems: use fit_in/place_in and the layout zones, smaller font sizes, or fewer items on screen.
+7. Return the FULL fixed script.
 
-OUTPUT FORMAT:
-Return a JSON object with the following structure:
+OUTPUT FORMAT: a JSON object
 {
-  "fixedCode": "Full python script string...",
-  "explanation": "Brief explanation of what was fixed..."
+  "fixedCode": "the full Python script",
+  "explanation": "one or two sentences on what was fixed"
 }
 
-BROKEN_CODE:
-{{brokenCode}}
-
-ERROR_LOG:
+PROBLEMS:
 {{errorLog}}
+
+BROKEN_CODE (line numbers added for reference; do not include them in fixedCode):
+{{brokenCode}}

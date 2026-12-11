@@ -16,6 +16,36 @@ export type ExportPhaseId =
   | "phase8_refinement"
   | "phase9_audio";
 
+export type Board = "CBSE" | "ICSE" | "WBBSE" | "WBCHSE";
+export type Subject = "math" | "physics";
+export type Curriculum = { board: Board; classLevel: number; subject: Subject; chapter?: string };
+
+/** Mirrors services/curriculum/curriculum.ts (kept here so the client bundle stays small). */
+export const BOARDS: Array<{ id: Board; label: string; classes: [number, number] }> = [
+  { id: "CBSE", label: "CBSE", classes: [6, 12] },
+  { id: "ICSE", label: "ICSE / ISC", classes: [6, 12] },
+  { id: "WBBSE", label: "West Bengal (WBBSE)", classes: [6, 10] },
+  { id: "WBCHSE", label: "West Bengal HS (WBCHSE)", classes: [11, 12] },
+];
+
+function audienceForClass(classLevel: number): TargetAudience {
+  if (classLevel <= 8) return "beginner";
+  if (classLevel <= 10) return "intermediate";
+  return "advanced";
+}
+
+/** "CBSE 9 · MATH" for curriculum runs, the audience level for older ones. */
+export function audienceLabel(input: RunState["input"]): string {
+  const c = input.curriculum;
+  if (!c) return input.targetAudience.toUpperCase();
+  return `${c.board} ${c.classLevel} · ${c.subject === "math" ? "MATH" : "PHYSICS"}`;
+}
+
+function classRange(board: Board): number[] {
+  const [lo, hi] = BOARDS.find((b) => b.id === board)!.classes;
+  return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
+}
+
 export type PhaseRecord = {
   status: "pending" | "queued" | "running" | "success" | "error";
   startedAt?: string;
@@ -39,6 +69,7 @@ export type RunState = {
     topic: string;
     targetAudience: TargetAudience;
     desiredDurationMinutes: number;
+    curriculum?: Curriculum;
   };
   phases: Record<string, PhaseRecord>;
   artifacts: Record<string, string | undefined>;
@@ -98,19 +129,42 @@ export function CreateProjectForm() {
   const [loading, setLoading] = useState(false);
   const [form, setForm] = useState({
     topic: "",
-    targetAudience: "beginner" as TargetAudience,
-    desiredDurationMinutes: 2,
+    desiredDurationMinutes: 1,
+    board: "CBSE" as Board,
+    classLevel: 9,
+    subject: "math" as Subject,
+    chapter: "",
   });
 
   const canCreate = useMemo(() => form.topic.trim().length > 0, [form.topic]);
 
+  function setBoard(board: Board) {
+    setForm((f) => {
+      const classes = classRange(board);
+      const classLevel = classes.includes(f.classLevel) ? f.classLevel : classes[0]!;
+      return { ...f, board, classLevel };
+    });
+  }
+
   async function createRun() {
     setLoading(true);
     try {
+      const chapter = form.chapter.trim();
+      const body = {
+        topic: form.topic.trim(),
+        targetAudience: audienceForClass(form.classLevel),
+        desiredDurationMinutes: form.desiredDurationMinutes,
+        curriculum: {
+          board: form.board,
+          classLevel: form.classLevel,
+          subject: form.subject,
+          ...(chapter ? { chapter } : {}),
+        },
+      };
       const res = await fetch("/api/runs", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(form),
+        body: JSON.stringify(body),
       });
       if (!res.ok) throw new Error(await apiErrorMessage(res));
       const { run } = await res.json() as { run: RunState };
@@ -154,51 +208,40 @@ export function CreateProjectForm() {
             }}
             onFocus={(e) => e.target.style.borderColor = "#ffffff"}
             onBlur={(e) => e.target.style.borderColor = COLORS.border}
-            placeholder="e.g. How Black Holes Warp Time"
+            placeholder="e.g. Adding fractions with unlike denominators"
           />
         </label>
 
         <div style={{ display: "flex", gap: 20 }}>
-          <label style={{ display: "grid", gap: 8, flex: 2 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: COLORS.textSecondary, textTransform: "uppercase", letterSpacing: "0.1em" }}>Audience</div>
-            <div style={{ position: "relative" }}>
-              <select
-                value={form.targetAudience}
-                onChange={(e) => setForm((f) => ({ ...f, targetAudience: e.target.value as TargetAudience }))}
-                style={{
-                  width: "100%",
-                  padding: "16px",
-                  paddingRight: "40px",
-                  backgroundColor: "#000",
-                  border: `1px solid ${COLORS.border}`,
-                  borderRadius: 12,
-                  color: "white",
-                  fontSize: 16,
-                  outline: "none",
-                  appearance: "none",
-                  cursor: "pointer",
-                  transition: "all 0.2s"
-                }}
-                onFocus={(e) => e.target.style.borderColor = "#ffffff"}
-                onBlur={(e) => e.target.style.borderColor = COLORS.border}
-              >
-                <option value="beginner">Beginner</option>
-                <option value="intermediate">Intermediate</option>
-                <option value="advanced">Advanced</option>
-              </select>
-              <div style={{ 
-                position: "absolute", right: 16, top: "50%", transform: "translateY(-50%)", 
-                pointerEvents: "none", color: COLORS.textSecondary, fontSize: 12 
-              }}>▼</div>
-            </div>
-          </label>
-
+          <FormSelect
+            label="Board"
+            flex={2}
+            value={form.board}
+            onChange={(v) => setBoard(v as Board)}
+            options={BOARDS.map((x) => ({ value: x.id, label: x.label }))}
+          />
+          <FormSelect
+            label="Class"
+            flex={1}
+            value={String(form.classLevel)}
+            onChange={(v) => setForm((f) => ({ ...f, classLevel: Number(v) }))}
+            options={classRange(form.board).map((c) => ({ value: String(c), label: `Class ${c}` }))}
+          />
+          <FormSelect
+            label="Subject"
+            flex={1}
+            value={form.subject}
+            onChange={(v) => setForm((f) => ({ ...f, subject: v as Subject }))}
+            options={[{ value: "math", label: "Mathematics" }, { value: "physics", label: "Physics" }]}
+          />
           <label style={{ display: "grid", gap: 8, flex: 1 }}>
             <div style={{ fontSize: 12, fontWeight: 600, color: COLORS.textSecondary, textTransform: "uppercase", letterSpacing: "0.1em" }}>Duration</div>
             <div style={{ position: "relative" }}>
               <input
                 type="number"
-                min={1}
+                min={0.5}
+                max={5}
+                step={0.5}
                 value={form.desiredDurationMinutes}
                 onChange={(e) => setForm((f) => ({ ...f, desiredDurationMinutes: Number(e.target.value) }))}
                 style={{
@@ -216,6 +259,25 @@ export function CreateProjectForm() {
             </div>
           </label>
         </div>
+
+        <label style={{ display: "grid", gap: 8 }}>
+          <div style={{ fontSize: 12, fontWeight: 600, color: COLORS.textSecondary, textTransform: "uppercase", letterSpacing: "0.1em" }}>Chapter (optional)</div>
+          <input
+            value={form.chapter}
+            maxLength={120}
+            onChange={(e) => setForm((f) => ({ ...f, chapter: e.target.value }))}
+            style={{
+              padding: "16px",
+              backgroundColor: "#000",
+              border: `1px solid ${COLORS.border}`,
+              borderRadius: 12,
+              color: "white",
+              fontSize: 16,
+              outline: "none",
+            }}
+            placeholder="e.g. Light: Reflection and Refraction"
+          />
+        </label>
 
         <button
           disabled={!canCreate || loading}
@@ -256,6 +318,47 @@ export function CreateProjectForm() {
         </button>
       </div>
     </section>
+  );
+}
+
+function FormSelect(props: {
+  label: string;
+  value: string;
+  options: Array<{ value: string; label: string }>;
+  onChange: (value: string) => void;
+  flex: number;
+}) {
+  return (
+    <label style={{ display: "grid", gap: 8, flex: props.flex }}>
+      <div style={{ fontSize: 12, fontWeight: 600, color: COLORS.textSecondary, textTransform: "uppercase", letterSpacing: "0.1em" }}>{props.label}</div>
+      <div style={{ position: "relative" }}>
+        <select
+          value={props.value}
+          onChange={(e) => props.onChange(e.target.value)}
+          style={{
+            width: "100%",
+            padding: "16px",
+            paddingRight: "40px",
+            backgroundColor: "#000",
+            border: `1px solid ${COLORS.border}`,
+            borderRadius: 12,
+            color: "white",
+            fontSize: 16,
+            outline: "none",
+            appearance: "none",
+            cursor: "pointer",
+          }}
+        >
+          {props.options.map((o) => (
+            <option key={o.value} value={o.value}>{o.label}</option>
+          ))}
+        </select>
+        <div style={{
+          position: "absolute", right: 16, top: "50%", transform: "translateY(-50%)",
+          pointerEvents: "none", color: COLORS.textSecondary, fontSize: 12
+        }}>▼</div>
+      </div>
+    </label>
   );
 }
 
@@ -318,7 +421,7 @@ export function ActiveProjectsList() {
               <div>
                 <div className="brand" style={{ fontSize: "1.2rem", fontWeight: 700 }}>{run.input.topic}</div>
                 <div style={{ fontSize: 13, color: COLORS.textSecondary, marginTop: 6, display: "flex", gap: 8, alignItems: "center" }}>
-                  <span style={{ backgroundColor: "rgba(255,255,255,0.05)", padding: "2px 8px", borderRadius: 4 }}>{run.input.targetAudience.toUpperCase()}</span>
+                  <span style={{ backgroundColor: "rgba(255,255,255,0.05)", padding: "2px 8px", borderRadius: 4 }}>{audienceLabel(run.input)}</span>
                   <span>·</span>
                   <span>{run.input.desiredDurationMinutes}m</span>
                   <span>·</span>
@@ -456,7 +559,7 @@ export function ProjectProgressTracking({ runId, isDev = false }: { runId: strin
           <div>
             <h1 className="brand" style={{ fontSize: "2.5rem", fontWeight: 800, margin: 0, letterSpacing: "-0.04em" }}>{run.input.topic}</h1>
             <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 12 }}>
-               <div style={{ padding: "4px 12px", borderRadius: 100, backgroundColor: "rgba(168, 85, 247, 0.1)", color: "#a855f7", fontSize: 12, fontWeight: 700 }}>{run.input.targetAudience.toUpperCase()}</div>
+               <div style={{ padding: "4px 12px", borderRadius: 100, backgroundColor: "rgba(168, 85, 247, 0.1)", color: "#a855f7", fontSize: 12, fontWeight: 700 }}>{audienceLabel(run.input)}</div>
                <div style={{ color: COLORS.textSecondary, fontSize: 14, fontWeight: 500 }}>{run.input.desiredDurationMinutes} MINUTE STORYBOARD</div>
             </div>
           </div>
@@ -682,7 +785,7 @@ export function VideoEditor({ runId }: { runId: string }) {
             </div>
             <div style={{ padding: 20, backgroundColor: "#000", borderRadius: 16, border: `1px solid ${COLORS.border}` }}>
               <div style={{ fontSize: 11, fontWeight: 700, color: COLORS.textSecondary, textTransform: "uppercase", marginBottom: 8 }}>Audience</div>
-              <div style={{ fontSize: 14, fontWeight: 600 }}>{run.input.targetAudience.toUpperCase()}</div>
+              <div style={{ fontSize: 14, fontWeight: 600 }}>{audienceLabel(run.input)}</div>
             </div>
           </div>
         </div>

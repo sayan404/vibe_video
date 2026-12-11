@@ -76,6 +76,12 @@ export interface ClaudeRequest {
    * at least ~512 tokens to be cached at all.
    */
   cachedPrefix?: string;
+  /**
+   * Shared reference text (e.g. the scene authoring guide) sent as the system prompt
+   * with its own cache breakpoint, ahead of everything else. Identical across runs,
+   * so calls to the same model share one cache entry.
+   */
+  cachedSystem?: string;
   system?: string;
   images?: ClaudeImage[];
   /** Explicit model, overriding the task default and env vars. */
@@ -134,6 +140,15 @@ function buildContent(req: ClaudeRequest): Anthropic.Beta.BetaContentBlockParam[
   return blocks;
 }
 
+function systemParam(req: ClaudeRequest): { system?: Anthropic.Beta.BetaTextBlockParam[] | string } {
+  if (!req.cachedSystem) return req.system ? { system: req.system } : {};
+  const blocks: Anthropic.Beta.BetaTextBlockParam[] = [
+    { type: "text", text: req.cachedSystem, cache_control: { type: "ephemeral" } },
+  ];
+  if (req.system) blocks.push({ type: "text", text: req.system });
+  return { system: blocks };
+}
+
 // Haiku has no server-side refusal fallback; the other current models do.
 function supportsFallbacks(model: string): boolean {
   return !model.includes("haiku");
@@ -147,7 +162,7 @@ function baseParams(req: ClaudeRequest) {
     // "default" routes a declined request to a suitable fallback model by refusal category.
     ...(supportsFallbacks(model) ? { betas: [FALLBACK_BETA], fallbacks: "default" as const } : {}),
     thinking: { type: "adaptive" as const },
-    ...(req.system ? { system: req.system } : {}),
+    ...systemParam(req),
     messages: [{ role: "user" as const, content: buildContent(req) }],
     output_config: { effort: resolveEffort(req.task, req.effort) },
   };

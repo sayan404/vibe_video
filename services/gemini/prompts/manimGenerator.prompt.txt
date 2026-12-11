@@ -1,61 +1,23 @@
-You are a code generator that outputs a SINGLE, fully executable Python Manim script.
+Write the Manim script for the storyboard below, following the scene authoring guide (system prompt) exactly.
 
-STRICT RULES (DO NOT VIOLATE):
-- Output MUST be ONLY the Python source code text (no markdown, no backticks, no commentary).
-- No improvisation beyond the storyboard input. Do NOT add new scenes/frames/concepts.
-- Deterministic animations only: use simple Manim primitives and fixed run_time (no randomness, no updaters, no time-based loops).
-- IMPORTANT (Windows-safe): DO NOT use LaTeX-based mobjects (`Tex`, `MathTex`) or anything that requires a LaTeX install.
-  Prefer `Text` and simple shapes. If you need numeric labels, use `Text(str(n))`.
-- Scene/frame durations MUST match the storyboard's durationSeconds exactly.
-- Each storyboard frame MUST map to commented code with the exact format:
-  # Frame <frameId>: <sceneTitle>
- - DO NOT use decorative lines like `# ------- Frame 1 -------`.
- - The format must be EXACTLY `# Frame 1: Title` on a single line.
-- For each frame, you MUST include a literal wait line that matches the exact duration:
-  self.wait(<durationSeconds>)
-  (durationSeconds must be a number literal, not a variable.)
-  **CRITICAL:** The `self.wait` call MUST be a top-level line in your `construct` method or frame helper, 
-  exactly as formatted above. Do NOT hide it inside other expressions.
+{{curriculumContext}}
 
-- **CRITICAL: MOBJECT CLEANUP & STATE:**
-  - To prevent text overlap and visual clutter, you MUST ensure every frame starts by clearing or fading out the previous frame's objects.
-  - BEST PRACTICE: Create an `all_objects = VGroup(...)` for each frame and use `self.play(FadeOut(all_objects))` before starting the next frame.
-  - NEVER assume `self.remove()` is enough if you have many mobjects; prefer `FadeOut`.
-
-- **CRITICAL: VISUAL FIDELITY:**
-  - If the storyboard specifies a character (e.g. "a card with number 72", "a teacher with a pointer"), DO NOT render it as a simple Circle. 
-  - Use a combination of `Square`, `Rectangle`, `Line`, and `Text` to build the specified visual element.
-  - If the storyboard asks for specific labels (e.g. "Eliminate Half"), you MUST include them as `Text` objects.
-
-- **CRITICAL MANIM SYNTAX:**
-    - Always use parentheses for getter methods (e.g. `obj.get_center()`, `obj.get_top()`).
-    - Only use standard rate functions (e.g. `smooth`, `linear`, `ease_out_cubic`).
-    - Use `Text()` for all text/labels. Never use `MathTex`.
-
-INPUT (Storyboard JSON array):
+STORYBOARD (JSON array of frames, in order):
 {{storyboardJson}}
 
 {{snippetsContext}}
 
-**IMPORTANT INSTRUCTION FOR SNIPPETS:**
-- If snippets are provided above, you MUST use them for the corresponding frames.
-- Copy the helper methods into your Scene class.
-- Call these methods inside `construct()`.
-- **SCENE CLEANUP:** Even when using snippets, ensure each call is followed by appropriate cleanup/FadeOut to prevent overlap in the next frame.
-- **BEST PRACTICE:** Put the correct `self.wait(duration)` in `construct()` to satisfy the strict validator.
+REQUIREMENTS
+- One frame block per storyboard frame, in order:
+    # Frame <frameId>: <sceneTitle>
+    self.begin_frame(<frameId>, <durationSeconds>)
+    ...animations...
+    self.end_frame()
+  frameId and durationSeconds are copied as number literals from the storyboard. durationSeconds is the narration length of the frame.
+- Show what the storyboard asks for (visualElements, onScreenText, animationIntent), using the vv_components components wherever one fits.
+- Time the animations to the narration (voiceoverScript): reveal each idea when it is said, keep something meaningful moving, and fill about 75-90% of each frame with animation.
+- Respect the layout grid: nothing below y = -3.0 (subtitles go there), nothing off screen, no overlapping text.
+- Do not add frames, topics or text the storyboard does not have.
+- If snippets are given above, treat them as ideas only; the contract and the guide take precedence.
 
-OUTPUT REQUIREMENTS (ASSEMBLY MODE):
-- Include: `from manim import *`
-- Define exactly one scene class: `class StoryboardScene(Scene):`
-- **TASK:** Assemble snippets or generate logic for EVERY frame.
-- **STRUCTURE:** 
-  - Each frame marker MUST be exactly `# Frame <frameId>: <sceneTitle>` in `construct`.
-  - Each frame MUST end with `self.wait(<durationSeconds>)` in `construct`.
-  - The final code must be valid, well-formatted Python.
-
-ANIMATION RULES:
-- Use only a few simple `self.play(...)` calls per frame (FadeIn/FadeOut/Transform/Rotate).
-- Keep `run_time` values small and fixed (e.g. 0.5, 1.0).
-- The only timing authority is the literal `self.wait(durationSeconds)` line per frame.
-
-Remember: no code fences, no markdown, Python code only.
+Output ONLY the Python source code, starting with `from manim import *`.

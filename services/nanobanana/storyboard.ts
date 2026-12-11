@@ -5,6 +5,14 @@ import { GoogleGenAI } from "@google/genai";
 import { generateText } from "../llm/claude.js";
 import { z } from "zod";
 import { TopicResearchOutputSchema, type TopicResearchOutput } from "../gemini/research.js";
+import {
+  applyNarrationTiming,
+  budgetFeedback,
+  checkNarrationBudget,
+  narrationWpm,
+  wordBudget,
+  type NarrationBudget
+} from "../pipeline/timing.js";
 
 /**
  * Phase 2: Storyboard Engine (Nano Banana)
@@ -87,6 +95,12 @@ export interface StoryboardOptions {
    * Abort signal for request cancellation/timeouts (caller-owned).
    */
   signal?: AbortSignal;
+  /** Curriculum/audience block (see services/curriculum); empty for general runs. */
+  context?: string;
+  /** Target video length in seconds; drives the narration word budget. */
+  targetSeconds?: number;
+  /** Called with the narration budget check of the accepted storyboard. */
+  onBudget?: (budget: NarrationBudget) => void;
 }
 
 function stripCodeFences(text: string): string {
@@ -110,8 +124,27 @@ function defaultPromptPath(): string {
   return path.join(__dirname, "prompts", "storyboard.prompt.txt");
 }
 
-function fillTemplate(template: string, research: StoryboardInput): string {
-  return template.replaceAll("{{researchJson}}", JSON.stringify(research, null, 2));
+function narrationRules(targetSeconds: number | undefined): string {
+  const wpm = narrationWpm();
+  if (!targetSeconds) {
+    return `NARRATION PACE: voiceover is read at ${wpm} words per minute; set each frame's durationSeconds to fit its voiceover.`;
+  }
+  // Frame count is not known yet: budget for a typical 6-8 frames.
+  const budget = wordBudget(targetSeconds, 7, wpm);
+  return [
+    `NARRATION BUDGET (strict): the video is ${Math.round(targetSeconds)} seconds long and the voiceover is read at ${wpm} words per minute.`,
+    `- All voiceoverScript text together: at most ${budget} words. Each frame's durationSeconds = its word count / ${(wpm / 60).toFixed(1)} + 1.5.`,
+    "- Frame durations are recomputed from the narration afterwards, so a longer voiceover makes a longer video.",
+    "- Write narration the way a good teacher speaks: short sentences, one idea per frame, no filler.",
+    "- Describe in animationIntent how the visuals move WHILE the narration plays (what appears on which sentence), so the picture never sits still for long."
+  ].join("\n");
+}
+
+function fillTemplate(template: string, research: StoryboardInput, options: StoryboardOptions): string {
+  return template
+    .replaceAll("{{researchJson}}", JSON.stringify(research, null, 2))
+    .replaceAll("{{curriculumContext}}", options.context || "(general audience)")
+    .replaceAll("{{narrationRules}}", narrationRules(options.targetSeconds));
 }
 
 function assertObjectiveCoverage(input: StoryboardInput, output: StoryboardOutput): void {
@@ -170,7 +203,8 @@ function assertNoManimOrCode(output: StoryboardOutput): void {
 }
 
 function enforceObjectiveCoverage(input: StoryboardInput, output: StoryboardOutput): StoryboardOutput {
-  // If objectives are missing, deterministically append them verbatim to the last frame's voiceoverScript.
+  // If objectives are missing, record them verbatim in the last frame's animationIntent. Never in the
+  // narration: it is spoken and shown as subtitles, where an objective statement reads badly.
   const corpus = output
     .map((f) =>
       [
@@ -188,9 +222,9 @@ function enforceObjectiveCoverage(input: StoryboardInput, output: StoryboardOutp
 
   const lastIdx = output.length - 1;
   const last = output[lastIdx]!;
-  const appended = [last.voiceoverScript, "", ...missing].join("\n").trim();
+  const appended = [last.animationIntent, "Learning objectives also covered:", ...missing].join("\n").trim();
 
-  const patched = output.map((f, i) => (i === lastIdx ? { ...f, voiceoverScript: appended } : f));
+  const patched = output.map((f, i) => (i === lastIdx ? { ...f, animationIntent: appended } : f));
   return StoryboardOutputSchema.parse(patched);
 }
 
@@ -310,22 +344,44 @@ export async function runStoryboardEngine(
   const promptTemplatePath = options.promptTemplatePath ?? defaultPromptPath();
 
   const template = await loadPromptTemplate(promptTemplatePath);
-  const prompt = fillTemplate(template, research);
+  const prompt = fillTemplate(template, research, options);
 
-  // 1. Generate Storyboard JSON (Claude)
-  const storyboardText = await generateText({
-    prompt,
-    model: options.reasoningModel,
-    task: "storyboard"
-  });
+  // 1. Generate Storyboard JSON (Claude). If the narration is far over the word budget
+  // for the target length, ask once for a trimmed version (the prompt is a cached prefix,
+  // so the retry pays mostly cache-read prices).
+  let storyboard: StoryboardOutput | null = null;
+  let feedback = "";
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const storyboardText = await generateText({
+      cachedPrefix: prompt,
+      prompt: feedback,
+      model: options.reasoningModel,
+      task: "storyboard",
+      label: `storyboard-${attempt}`
+    });
+    const candidate = StoryboardOutputSchema.parse(parseStrictJson(storyboardText));
+    storyboard = candidate;
+    if (!options.targetSeconds) break;
+    const budget = checkNarrationBudget(candidate, options.targetSeconds);
+    if (!budget.overBudget) break;
+    console.warn(
+      `[Storyboard] Narration ${budget.totalWords} words > budget ${budget.budgetWords} ` +
+        `(would run ${Math.round(budget.projectedSeconds)}s for a ${Math.round(budget.targetSeconds)}s target).` +
+        (attempt === 1 ? " Asking for a shorter version." : " Keeping it; the video will run long.")
+    );
+    feedback = budgetFeedback(budget);
+  }
+  if (!storyboard) throw new Error("Storyboard generation produced no output.");
 
-  const parsed = parseStrictJson(storyboardText);
-  let storyboard = StoryboardOutputSchema.parse(parsed);
 
   // Deterministic policy checks (with deterministic repair for objective coverage)
   storyboard = enforceObjectiveCoverage(research, storyboard);
   assertObjectiveCoverage(research, storyboard);
   assertNoManimOrCode(storyboard);
+
+  // Timing follows the narration.
+  storyboard = StoryboardOutputSchema.parse(applyNarrationTiming(storyboard));
+  if (options.targetSeconds) options.onBudget?.(checkNarrationBudget(storyboard, options.targetSeconds));
 
   // Optional: generate a sketch image per frame and attach imagePath.
   if (options.imageOutputDir && !imageApiKey) {

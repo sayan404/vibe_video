@@ -6,7 +6,7 @@ import { z } from "zod";
 import { createTwoFilesPatch } from "diff";
 import { VideoCritiqueOutputSchema, type VideoCritiqueOutput } from "../critique/critique.js";
 import { StoryboardOutputSchema } from "../nanobanana/storyboard.js";
-import { normalizeToNoTex } from "../utils/manim.js";
+import { prepareScriptForRender } from "../utils/manim.js";
 
 export const IterationInputSchema = z
   .object({
@@ -428,7 +428,7 @@ export async function runIterationEngine(
       });
       console.log(`[IterationEngine] Received ${out.updatedCode.length} chars of code, ${out.changeLog.length} change(s).`);
 
-      const normalizedUpdatedCode = normalizeToNoTex(
+      const normalizedUpdatedCode = prepareScriptForRender(
         normalizeWaitLinesToOriginalByFrame(
           input.originalManimCode,
           normalizeFrameHeaderLinesToOriginal(input.originalManimCode, out.updatedCode)

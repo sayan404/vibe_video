@@ -221,7 +221,7 @@ export function buildExecArgs(job: SandboxJob, sessionDir: string, containerName
   const seconds = Math.max(1, Math.ceil(job.timeoutMs / 1000));
   return [
     "exec",
-    "--workdir", CONTAINER_WORKDIR,
+    "--workdir", toContainerPath(workDir, workDir, sessionDir),
     containerName,
     // In-container limit: TERM the job's whole process group, KILL 5 s later.
     "timeout", "--kill-after=5s", `${seconds}s`,
@@ -407,11 +407,13 @@ export function sandboxMode(): "local" | "docker" {
 function execute(
   cmd: string,
   args: string[],
-  opts: { env?: NodeJS.ProcessEnv; timeoutMs: number; onTimeout?: () => void }
+  opts: { env?: NodeJS.ProcessEnv; timeoutMs: number; onTimeout?: () => void; cwd?: string }
 ): Promise<SandboxResult> {
   const started = Date.now();
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], env: opts.env, windowsHide: true });
+    const child = spawn(cmd, args, {
+      stdio: ["ignore", "pipe", "pipe"], env: opts.env, cwd: opts.cwd, windowsHide: true,
+    });
     const out: Buffer[] = [];
     let outBytes = 0;
     let stderr = "";
@@ -485,7 +487,10 @@ export async function runInSandbox(job: SandboxJob): Promise<SandboxResult> {
     if (sandboxMode() === "docker") return await runInDocker(job, label);
 
     const { cmd, args } = localCommand(job);
-    const result = await execute(cmd, args, { env: buildRenderEnv(), timeoutMs: job.timeoutMs });
+    // Same working directory as in docker mode (the job's workDir), so relative paths agree.
+    const result = await execute(cmd, args, {
+      env: buildRenderEnv(), timeoutMs: job.timeoutMs, cwd: path.resolve(job.workDir),
+    });
     if (result.timedOut) console.warn(`[Sandbox:${label}] timed out after ${job.timeoutMs}ms; process killed.`);
     return result;
   } finally {

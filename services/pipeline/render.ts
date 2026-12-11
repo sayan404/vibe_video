@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { buildRenderEnv, hostPath, runInSandbox } from "../sandbox/runner.js";
+import { TimelineSchema } from "./captions.js";
 
 export const RenderMetadataSchema = z
   .object({
@@ -22,9 +23,27 @@ export const RenderMetadataSchema = z
       .nonempty(),
     frameCount: z.number().int().positive(),
     stdout: z.string(),
-    stderr: z.string()
+    stderr: z.string(),
+    /** Real frame timings, still time and layout issues recorded by VVScene (null for older scripts). */
+    timeline: TimelineSchema.nullable().optional()
   })
   .strict();
+
+export type RenderQuality = "low" | "medium" | "high" | "ultra";
+
+/** Manim's output folder name per quality preset. */
+export const QUALITY_DIR: Record<RenderQuality, string> = {
+  low: "480p15",
+  medium: "720p30",
+  high: "1080p60",
+  ultra: "2160p60"
+};
+
+/** Quality of the final render (default 720p30); VV_FINAL_QUALITY overrides it. */
+export function finalRenderQuality(): RenderQuality {
+  const q = process.env.VV_FINAL_QUALITY as RenderQuality | undefined;
+  return q && q in QUALITY_DIR ? q : "medium";
+}
 
 export type RenderMetadata = z.infer<typeof RenderMetadataSchema>;
 
@@ -43,7 +62,7 @@ export interface ManimRenderInput {
    * Manim quality preset (mapped by python entrypoint).
    * Default: "low"
    */
-  quality?: "low" | "medium" | "high" | "ultra";
+  quality?: RenderQuality;
   /**
    * Optional media_dir override passed to Manim.
    * Default: "python/manim_renderer/media"
@@ -198,3 +217,74 @@ export async function runManimRenderExecutor(
   throw lastError ?? new Error("MANIM_RENDER_FAILED: unknown error");
 }
 
+// ---- dry-run probe ----------------------------------------------------------------
+
+const ProbeMessageSchema = z.object({ line: z.number().int().nullable().optional(), message: z.string() }).passthrough();
+
+export const ProbeReportSchema = z
+  .object({
+    ok: z.boolean(),
+    lint: z
+      .object({
+        errors: z.array(ProbeMessageSchema),
+        warnings: z.array(ProbeMessageSchema),
+        usesVVScene: z.boolean()
+      })
+      .passthrough()
+      .nullable(),
+    runtimeError: z
+      .object({
+        message: z.string(),
+        line: z.number().int().nullable().optional(),
+        code: z.string().nullable().optional(),
+        traceback: z.string().optional()
+      })
+      .passthrough()
+      .nullable(),
+    timeline: TimelineSchema.nullable(),
+    elapsedSeconds: z.number().optional()
+  })
+  .passthrough();
+
+export type ProbeReport = z.infer<typeof ProbeReportSchema>;
+
+/**
+ * Lints the script and runs construct() without drawing anything (seconds, not
+ * minutes): catches crashes, layout problems and timing problems before the render.
+ */
+export async function runManimProbe(input: {
+  scriptPath: string;
+  mediaDir: string;
+  workDir?: string;
+  sceneName?: string;
+  timeoutMs?: number;
+}): Promise<ProbeReport> {
+  await ensureDir(input.mediaDir);
+  const workDir = input.workDir ?? path.dirname(path.resolve(input.mediaDir));
+  const result = await runInSandbox({
+    tool: "render",
+    label: "manim-probe",
+    workDir,
+    timeoutMs: input.timeoutMs ?? 5 * 60 * 1000,
+    args: [
+      "--script", hostPath(input.scriptPath),
+      "--scene", input.sceneName ?? "StoryboardScene",
+      "--media_dir", hostPath(input.mediaDir),
+      "--probe",
+    ],
+  });
+  const stdout = result.stdout.toString("utf-8");
+  if (result.timedOut) {
+    return {
+      ok: false, lint: null, timeline: null,
+      runtimeError: { message: "The dry run timed out: the scene probably loops forever or builds far too many objects." },
+    };
+  }
+  try {
+    return ProbeReportSchema.parse(JSON.parse(stdout));
+  } catch (e) {
+    throw new Error(
+      `MANIM_PROBE_INVALID_PAYLOAD: ${String(e)}\nstdout:\n${stdout.slice(-2000)}\nstderr:\n${result.stderr.slice(-2000)}`
+    );
+  }
+}

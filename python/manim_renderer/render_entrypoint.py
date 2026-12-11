@@ -8,6 +8,18 @@ import time
 import shutil
 from typing import Any, Dict, List, Optional, Tuple
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+TIMELINE_NAME = "vv_timeline.json"
+
+
+def _child_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Environment for Manim/probe subprocesses: vv_components importable, UTF-8 output."""
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    env["PYTHONPATH"] = HERE + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    if extra:
+        env.update(extra)
+    return env
+
 
 def _read_text(path: str) -> str:
     with open(path, "r", encoding="utf-8") as f:
@@ -23,8 +35,10 @@ def _parse_storyboard_metadata_from_script(script_text: str) -> Dict[str, Any]:
 
     Contract assumptions (enforced by generator):
     - Each frame has a comment: `# Frame N: Title`
-    - Each frame contains one or more `self.wait(<durationSeconds>)` calls with numeric literals.
-      If multiple waits appear within a frame, their durations are summed for metadata purposes.
+    - VVScene scripts: each frame calls `self.begin_frame(N, <durationSeconds>)`; that
+      planned duration is used (the real one comes from the render timeline).
+    - Legacy scripts: each frame contains one or more `self.wait(<durationSeconds>)` calls
+      with numeric literals, summed per frame.
     """
     # Relaxed frame marker regex to match manimGenerator.ts and be more robust.
     # Matches: # Frame 1: Title, # Frame 1:Title, # Frame 1 Title
@@ -32,6 +46,7 @@ def _parse_storyboard_metadata_from_script(script_text: str) -> Dict[str, Any]:
     # Allow optional trailing inline comments after the wait call.
     # Relaxed wait regex: allow self.wait(5), self.wait(5.0), self.wait(5) # comment, etc.
     wait_re = re.compile(r"^\s*self\.wait\(\s*([0-9]+(?:\.[0-9]+)?)\s*\)")
+    begin_re = re.compile(r"^\s*self\.begin_frame\(\s*\d+\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)")
 
     frames: List[Dict[str, Any]] = []
     current: Optional[Dict[str, Any]] = None
@@ -51,12 +66,22 @@ def _parse_storyboard_metadata_from_script(script_text: str) -> Dict[str, Any]:
         if current is None:
             continue
 
+        m_begin = begin_re.match(line)
+        if m_begin:
+            current["planned"] = float(m_begin.group(1))
+            continue
+
         m_wait = wait_re.match(line)
         if m_wait:
             current["durationSeconds"] += float(m_wait.group(1))
 
     if current is not None:
         frames.append(current)
+
+    for f in frames:
+        planned = f.pop("planned", None)
+        if planned is not None:
+            f["durationSeconds"] = planned
 
     if not frames:
         raise ValueError("No frames found in script (missing '# Frame N: ...' comments).")
@@ -71,8 +96,7 @@ def _parse_storyboard_metadata_from_script(script_text: str) -> Dict[str, Any]:
         if f["durationSeconds"] <= 0:
             raise ValueError(
                 f"Non-positive durationSeconds for frameId={f['frameId']}. "
-                f"Found no literal 'self.wait(N)' calls for this frame. "
-                "Ensure each frame segment ends with a top-level self.wait() call."
+                "Found no 'self.begin_frame(N, seconds)' (or literal 'self.wait(N)') for this frame."
             )
 
     total = float(sum(f["durationSeconds"] for f in frames))
@@ -123,7 +147,7 @@ def _run_manim(
         text=True,
         encoding="utf-8",
         errors="replace",
-        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+        env=_child_env({"VV_TIMELINE_PATH": os.path.join(media_dir or ".", TIMELINE_NAME)}),
     )
     elapsed = time.time() - start
     return proc.returncode, proc.stdout, proc.stderr, elapsed
@@ -199,6 +223,50 @@ def _try_ffmpeg_concat_fallback(media_dir: str, scene_name: str) -> Tuple[bool, 
     return True, f"ffmpeg concat succeeded: {out_path}"
 
 
+def _apply_timeline(metadata: Dict[str, Any], timeline_path: str) -> Optional[Dict[str, Any]]:
+    """Replace planned durations with the real ones recorded by VVScene during the render."""
+    try:
+        with open(timeline_path, "r", encoding="utf-8") as f:
+            timeline = json.load(f)
+    except (OSError, ValueError):
+        return None
+    real = {fr["frameId"]: fr for fr in timeline.get("frames", [])}
+    for scene in metadata["sceneDurations"]:
+        fr = real.get(scene["frameId"])
+        if fr and fr.get("actual", 0) > 0:
+            scene["durationSeconds"] = float(fr["actual"])
+    if timeline.get("totalDuration"):
+        metadata["totalDuration"] = float(timeline["totalDuration"])
+    return timeline
+
+
+def _probe(script: str, scene: str, media_dir: Optional[str]) -> int:
+    """Lint + dry run (no frames drawn). Prints the probe report as one JSON object."""
+    base = media_dir or os.path.dirname(os.path.abspath(script))
+    os.makedirs(base, exist_ok=True)
+    out_path = os.path.join(base, "vv_probe.json")
+    if os.path.exists(out_path):
+        os.remove(out_path)
+    cmd = [sys.executable, "-m", "vv_components.probe", "--script", script, "--scene", scene,
+           "--out", out_path, "--media_dir", base]  # shares the LaTeX cache with the render
+    start = time.time()
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          env=_child_env({"VV_TIMELINE_PATH": ""}))
+    try:
+        with open(out_path, "r", encoding="utf-8") as f:
+            report = json.load(f)
+    except (OSError, ValueError):
+        report = {
+            "ok": False, "mode": "probe", "lint": None, "timeline": None,
+            "runtimeError": {"message": f"probe crashed (exit {proc.returncode})", "line": None, "code": None,
+                             "traceback": ((proc.stderr or "") + (proc.stdout or ""))[-4000:]},
+        }
+    report["elapsedSeconds"] = time.time() - start
+    sys.stdout.write(json.dumps(report))
+    sys.stdout.flush()
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--script", required=True, help="Path to python Manim script")
@@ -214,7 +282,19 @@ def main() -> int:
         default=None,
         help="Optional Manim media_dir override",
     )
+    ap.add_argument(
+        "--probe",
+        action="store_true",
+        help="Lint and dry-run the scene instead of rendering it",
+    )
     args = ap.parse_args()
+
+    if args.probe:
+        return _probe(args.script, args.scene, args.media_dir)
+
+    timeline_path = os.path.join(args.media_dir or ".", TIMELINE_NAME)
+    if os.path.exists(timeline_path):
+        os.remove(timeline_path)
 
     script_text = _read_text(args.script)
     metadata = _parse_storyboard_metadata_from_script(script_text)
@@ -243,6 +323,8 @@ def main() -> int:
             else:
                 err = (err or "") + f"\n[ffmpeg-fallback] {note}\n"
 
+    timeline = _apply_timeline(metadata, timeline_path) if code == 0 else None
+
     payload: Dict[str, Any] = {
         "ok": code == 0,
         "exitCode": code,
@@ -252,6 +334,7 @@ def main() -> int:
         "frameCount": metadata["frameCount"],
         "stdout": out,
         "stderr": err,
+        "timeline": timeline,
     }
 
     # Print a single JSON object (TS side parses this).

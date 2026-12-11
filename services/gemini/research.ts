@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { generateText } from "../llm/claude.js";
 import { z } from "zod";
+import { CurriculumSchema, curriculumContext } from "../curriculum/curriculum.js";
 
 /**
  * Phase 1: Topic Research Engine (Claude)
@@ -17,7 +18,9 @@ export const TopicResearchInputSchema = z
   .object({
     topic: z.string().min(1),
     targetAudience: z.enum(["beginner", "intermediate", "advanced"]),
-    desiredDurationMinutes: z.number().finite().positive()
+    desiredDurationMinutes: z.number().finite().positive(),
+    /** Board/class/subject the video is for; absent on runs created before milestone 4. */
+    curriculum: CurriculumSchema.optional()
   })
   .strict();
 
@@ -65,7 +68,8 @@ function fillTemplate(template: string, input: TopicResearchInput): string {
   return template
     .replaceAll("{{topic}}", input.topic)
     .replaceAll("{{targetAudience}}", input.targetAudience)
-    .replaceAll("{{desiredDurationMinutes}}", String(input.desiredDurationMinutes));
+    .replaceAll("{{desiredDurationMinutes}}", String(input.desiredDurationMinutes))
+    .replaceAll("{{curriculumContext}}", curriculumContext(input.curriculum) || "(general audience, no specific curriculum)");
 }
 
 function stripCodeFences(text: string): string {

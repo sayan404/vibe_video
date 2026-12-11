@@ -5,7 +5,11 @@ You MUST follow these rules:
 - No code.
 - No Manim syntax.
 - Describe visuals as a human animator would (camera, composition, motion, timing).
-- Every learning objective MUST appear verbatim somewhere in the storyboard output (recommendation: include each objective verbatim inside a frame's voiceoverScript).
+- Every learning objective MUST be taught by some frame. Copy each objective verbatim into the animationIntent of the frame that teaches it (animationIntent is never shown or spoken). Do NOT quote objectives in voiceoverScript: the narration teaches them in natural spoken words.
+
+{{curriculumContext}}
+
+{{narrationRules}}
 
 Input JSON (validated research):
 {{researchJson}}
@@ -26,5 +30,7 @@ Return EXACTLY a JSON ARRAY with this item shape:
 Constraints:
 - frameId must start at 1 and strictly increase by 1 each frame.
 - durationSeconds must be > 0.
-- Total duration should be close to desiredDurationMinutes * 60, but do not invent extra constraints.
+- Total duration must fit the narration budget above.
+- 4-9 frames. Frame 1 is a short title frame (topic and class); the last frame recaps the key result.
+- visualElements should be things a diagram can show: equations worked step by step, number lines, fraction bars, triangles with angle marks, graphs with a moving tangent, force arrows, ray diagrams, boxed formulas.
 - Keep voiceover concise and aligned with the targetAudience.

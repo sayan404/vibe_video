@@ -13,7 +13,10 @@
     "start:web": "npm --workspace apps/web run start",
     "sandbox:build": "docker build -f docker/render/Dockerfile -t vibe-video-render:latest python/manim_renderer",
     "worker": "tsx services/orchestrator/cli.ts worker",
-    "db:migrate": "tsx services/orchestrator/cli.ts migrate"
+    "db:migrate": "tsx services/orchestrator/cli.ts migrate",
+    "eval": "tsx services/eval/run.ts",
+    "test:py": "cd python/manim_renderer && python -m pytest tests -q -p no:cacheprovider --basetemp=.pytest-tmp -W ignore::DeprecationWarning",
+    "test": "tsx --test services/**/*.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",

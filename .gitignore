@@ -44,3 +44,6 @@ texts/
 # OS
 .DS_Store
 Thumbs.db
+# Test scratch and eval reports
+python/manim_renderer/.pytest-tmp/
+evals/results/

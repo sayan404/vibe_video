@@ -15,12 +15,17 @@ import {
   StoryboardOutputSchema,
   type StoryboardOutput
 } from "../nanobanana/storyboard.js";
-import { normalizeToNoTex } from "../utils/manim.js";
 import { runManimCodeGenerator } from "../gemini/manimGenerator.js";
 import {
+  finalRenderQuality,
+  QUALITY_DIR,
+  runManimProbe,
   runManimRenderExecutor,
   type RenderMetadata
 } from "./render.js";
+import { assessProbe, formatForRepair } from "./quality.js";
+import { buildCaptionCues, burnCaptionsArgs, toSrt, TimelineSchema, type Timeline } from "./captions.js";
+import { curriculumContext, curriculumTitle } from "../curriculum/curriculum.js";
 import {
   runVideoCritique,
   VideoCritiqueOutputSchema,
@@ -96,7 +101,14 @@ export const PipelineRunStateSchema = z
         voiceoverScriptPath: z.string().optional(),
         audioPath: z.string().optional(),
         readmePath: z.string().optional(),
-        lastSilentVideoPath: z.string().optional()
+        lastSilentVideoPath: z.string().optional(),
+        narrationBudgetJson: z.string().optional(),
+        probeReportJson: z.string().optional(),
+        timelineJson: z.string().optional(),
+        captionsPath: z.string().optional(),
+        captionedVideoPath: z.string().optional(),
+        /** The silent render the captions were burned into (captions are stale if it changed). */
+        captionsSourceVideo: z.string().optional()
       })
       .strict()
   })
@@ -313,6 +325,7 @@ Created: ${state.createdAt}
 - Topic: ${state.input.topic}
 - Target audience: ${state.input.targetAudience}
 - Desired duration (minutes): ${state.input.desiredDurationMinutes}
+- Curriculum: ${state.input.curriculum ? `${curriculumTitle(state.input.curriculum)}${state.input.curriculum.chapter ? ` (${state.input.curriculum.chapter})` : ""}` : "(none)"}
 
 ## Artifacts
 
@@ -356,10 +369,19 @@ async function phase2(runId: string): Promise<StoryboardOutput> {
   if (!state.artifacts.researchJson) throw new Error("Missing Phase 1 output (researchJson).");
   const research = await readJson<unknown>(state.artifacts.researchJson);
   const imagesDir = path.join(runDir(runId), "storyboard_images");
-  const out = await runStoryboardEngine(research, { imageOutputDir: imagesDir });
+  let budgetPath: string | undefined;
+  let budget: unknown;
+  const out = await runStoryboardEngine(research, {
+    imageOutputDir: imagesDir,
+    context: curriculumContext(state.input.curriculum),
+    targetSeconds: state.input.desiredDurationMinutes * 60,
+    onBudget: (b) => { budget = b; }
+  });
+  if (budget) budgetPath = await writeArtifactJson(runId, "phase2.narration-budget.json", budget);
   const p = await writeArtifactJson(runId, "phase2.storyboard.json", out);
   const next = await loadRunState(runId);
   next.artifacts.storyboardJson = p;
+  if (budgetPath) next.artifacts.narrationBudgetJson = budgetPath;
   await saveArtifacts(runId, next);
   return out;
 }
@@ -367,10 +389,15 @@ async function phase2(runId: string): Promise<StoryboardOutput> {
 async function phase3_5(runId: string): Promise<ComplexAnimationOutput> {
   const state = await loadRunState(runId);
   if (!state.artifacts.storyboardJson) throw new Error("Missing Phase 2 output (storyboardJson).");
+  if (!snippetsEnabled()) {
+    console.log("[Phase3.5] Snippets are off (VV_SNIPPETS=off); codegen works from the storyboard alone.");
+    return [];
+  }
   const storyboard = await readJson<unknown>(state.artifacts.storyboardJson);
 
   const out = await runComplexAnimationGenerator(storyboard, {
-    outputPath: path.join(runDir(runId), "phase3.5.snippets.json")
+    outputPath: path.join(runDir(runId), "phase3.5.snippets.json"),
+    context: curriculumContext(state.input.curriculum)
   });
 
   if (out.length > 0) {
@@ -381,6 +408,11 @@ async function phase3_5(runId: string): Promise<ComplexAnimationOutput> {
   }
 
   return out;
+}
+
+/** Phase 3.5 (per-frame snippets) is on unless VV_SNIPPETS=off; an eval decides whether it pays off. */
+function snippetsEnabled(): boolean {
+  return !["off", "0", "false"].includes((process.env.VV_SNIPPETS ?? "").trim().toLowerCase());
 }
 
 async function phase3(runId: string): Promise<{ pythonScript: string; savedTo: string }> {
@@ -398,7 +430,7 @@ async function phase3(runId: string): Promise<{ pythonScript: string; savedTo: s
 
   // Load snippets from Phase 3.5 if available
   let snippetsContext: string | undefined;
-  if (state.artifacts.complexSnippetsJson) {
+  if (state.artifacts.complexSnippetsJson && snippetsEnabled()) {
     console.log(`[Phase3] Found complexSnippetsJson at: ${state.artifacts.complexSnippetsJson}`);
     try {
       const snippets = await readJson<ComplexAnimationOutput>(state.artifacts.complexSnippetsJson);
@@ -420,7 +452,8 @@ async function phase3(runId: string): Promise<{ pythonScript: string; savedTo: s
   console.log("[Phase3] Calling runManimCodeGenerator...");
   const scriptOut = await runManimCodeGenerator(storyboard, {
     outputPath: path.join(runDir(runId), "phase3.manim.py"),
-    snippetsContext
+    snippetsContext,
+    context: curriculumContext(state.input.curriculum)
   });
   console.log(`[Phase3] Manim generator completed. Script saved to: ${scriptOut.savedTo}`);
 
@@ -432,82 +465,123 @@ async function phase3(runId: string): Promise<{ pythonScript: string; savedTo: s
   return scriptOut;
 }
 
+function envCount(name: string, fallback: number): number {
+  const n = Number(process.env[name]);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+/** Path of the mp4 Manim writes for a script rendered at a quality. */
+function renderedVideoFor(mediaDir: string, scriptPath: string, quality: keyof typeof QUALITY_DIR): string {
+  const stem = path.basename(scriptPath, path.extname(scriptPath));
+  return path.join(mediaDir, "videos", stem, QUALITY_DIR[quality], "StoryboardScene.mp4").replaceAll("\\", "/");
+}
+
+/**
+ * Phase 4: dry-run probe, repair, then the final render.
+ *
+ * 1. Probe (lint + construct() without drawing, seconds): errors go to repair.
+ * 2. Quality problems (layout, overruns, still picture) get at most
+ *    VV_MAX_QUALITY_REPAIRS (default 1) repair; if that repair breaks the script,
+ *    the last script that probed clean is rendered instead.
+ * 3. Final render at VV_FINAL_QUALITY (default 720p30). A render failure also goes
+ *    to repair. At most VV_MAX_REPAIRS (default 5) error repairs in total.
+ */
 async function phase4(runId: string): Promise<RenderMetadata> {
   const state = await loadRunState(runId);
   const scriptPath = state.artifacts.finalManimCodePath ?? state.artifacts.manimCodePath;
   if (!scriptPath) throw new Error("Missing Phase 3 output (manimCodePath).");
 
   const mediaDir = path.join(runDir(runId), "media");
+  const quality = finalRenderQuality();
+  const maxRepairs = envCount("VV_MAX_REPAIRS", 5);
+  const maxQualityRepairs = envCount("VV_MAX_QUALITY_REPAIRS", 1);
+
   let currentPath = scriptPath;
+  let fromQualityRepair = false;
+  let lastClean: string | null = null;
+  let repairs = 0;
+  let qualityRepairs = 0;
   let meta: RenderMetadata | null = null;
-  const MAX_REPAIRS = 10;
+  const log: Array<Record<string, unknown>> = [];
 
-  for (let attempt = 0; attempt <= MAX_REPAIRS; attempt++) {
-    const attemptNum = attempt + 1;
-    try {
-      // Save current script as an artifact for this attempt
-      const attemptContent = await readFile(currentPath, "utf-8");
-      const savedAttemptPath = await writeArtifact(runId, `phase4.attempt.${attemptNum}.py`, attemptContent);
-      console.log(`[Phase4] Attempt ${attemptNum}/${MAX_REPAIRS + 1} starting. Script: ${savedAttemptPath}`);
+  const repair = async (problems: string[], kind: "error" | "quality"): Promise<void> => {
+    const n = kind === "error" ? ++repairs : ++qualityRepairs;
+    const code = await readFile(currentPath, "utf-8");
+    const fixed = await runRepairEngine(code, formatForRepair(problems), { label: `repair-${kind}-${n}` });
+    currentPath = await writeArtifact(runId, `phase4.repair.${kind}.${n}.py`, fixed.fixedCode);
+    fromQualityRepair = kind === "quality";
+    log.push({ step: "repair", kind, n, explanation: fixed.explanation, script: currentPath });
+    const update = await loadRunState(runId);
+    update.artifacts.finalManimCodePath = currentPath;
+    await saveArtifacts(runId, update);
+  };
 
-      meta = await runManimRenderExecutor(
-        { scriptPath: currentPath, sceneName: "StoryboardScene", quality: "low", mediaDir },
-        { retries: 0, timeoutMs: 10 * 60 * 1000 }
-      );
-      console.log(`[Phase4] Attempt ${attemptNum} render successful.`);
-      break; // Success
-    } catch (e) {
-      const errMessage = e instanceof Error ? e.message : String(e);
-      console.warn(`[Phase4] Render failed (Attempt ${attemptNum}/${MAX_REPAIRS + 1}). Error: ${errMessage.slice(0, 200)}...`);
+  for (let round = 1; round <= maxRepairs + maxQualityRepairs + 2; round++) {
+    const probe = await runManimProbe({ scriptPath: currentPath, mediaDir });
+    const probePath = await writeArtifactJson(runId, `phase4.probe.${round}.json`, probe);
+    const verdict = assessProbe(probe);
+    log.push({ step: "probe", round, script: currentPath, errors: verdict.errors.length, problems: verdict.problems.length, stats: verdict.stats });
+    console.log(
+      `[Phase4] Probe ${round}: ${verdict.errors.length} error(s), ${verdict.problems.length} quality problem(s)` +
+        (verdict.stats ? `, still ${(verdict.stats.staticShare * 100).toFixed(0)}%, ${verdict.stats.totalDuration.toFixed(1)}s` : "")
+    );
+    const probeUpdate = await loadRunState(runId);
+    probeUpdate.artifacts.probeReportJson = probePath;
+    await saveArtifacts(runId, probeUpdate);
 
-      // Determine if retryable via repair
-      if (attempt < MAX_REPAIRS) {
-        console.warn(`[Phase4] Invoking repair for attempt ${attemptNum}...`);
-        const brokenCode = await readFile(currentPath, "utf-8");
-        const fixed = await runRepairEngine(brokenCode, errMessage);
-
-        const repairFilename = `phase4.repair.${attemptNum}.py`;
-        const repairPath = await writeArtifact(runId, repairFilename, fixed.fixedCode);
-        currentPath = repairPath;
-
-        // Update artifacts so we track the latest "best effort" code
-        const update = await loadRunState(runId);
-        update.artifacts.finalManimCodePath = repairPath;
-        await saveArtifacts(runId, update);
+    if (verdict.errors.length > 0) {
+      if (fromQualityRepair && lastClean) {
+        console.warn("[Phase4] The quality repair broke the script; rendering the last clean version instead.");
+        currentPath = lastClean;
+        fromQualityRepair = false;
+        qualityRepairs = maxQualityRepairs;
         continue;
       }
-      throw e;
+      if (repairs >= maxRepairs) {
+        throw new Error(`Script still fails its checks after ${repairs} repair(s):\n${formatForRepair(verdict.errors)}`);
+      }
+      await repair(verdict.errors, "error");
+      continue;
+    }
+
+    lastClean = currentPath;
+    if (verdict.problems.length > 0 && qualityRepairs < maxQualityRepairs) {
+      await repair(verdict.problems, "quality");
+      continue;
+    }
+
+    try {
+      console.log(`[Phase4] Rendering ${path.basename(currentPath)} at ${QUALITY_DIR[quality]}...`);
+      meta = await runManimRenderExecutor(
+        { scriptPath: currentPath, sceneName: "StoryboardScene", quality, mediaDir },
+        { retries: 0, timeoutMs: 20 * 60 * 1000 }
+      );
+      log.push({ step: "render", script: currentPath, quality });
+      break;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      log.push({ step: "render-failed", script: currentPath, error: message.slice(0, 500) });
+      if (repairs >= maxRepairs) throw e;
+      await repair([`Render failed:\n${message.slice(-4000)}`], "error");
     }
   }
 
-  if (!meta) throw new Error("Render failed after repairs.");
+  await writeArtifactJson(runId, "phase4.log.json", log);
+  if (!meta) throw new Error("Render did not finish: repair rounds exhausted.");
 
   const metaPath = await writeArtifactJson(runId, "phase4.render.json", meta);
-  // Prefer the actual scene output MP4 for the current code stage.
-  // (We may have older mp4s in the run folder from previous renders.)
-  const expectedStage =
-    state.artifacts.finalManimCodePath && state.artifacts.finalManimCodePath !== state.artifacts.manimCodePath
-      ? "phase6.manim.refined"
-      : "phase3.manim";
-  const expected = path.join(mediaDir, "videos", expectedStage, "480p15", "StoryboardScene.mp4");
-  const expectedPosix = expected.replaceAll("\\", "/");
-  const video = (await stat(expected).then(() => expectedPosix).catch(() => null)) ??
+  const expected = renderedVideoFor(mediaDir, currentPath, quality);
+  const video = (await stat(expected).then(() => expected).catch(() => null)) ??
     (await findLatestFileRecursive(mediaDir, ".mp4"));
 
   const next = await loadRunState(runId);
   next.artifacts.renderMetadataJson = metaPath;
-  if (video) {
-    next.artifacts.renderedVideoPath = video;
-    next.artifacts.lastSilentVideoPath = video;
-  }
-
-  // Since we are skipping Phase 5 & 6 for now, declare Phase 4 output as final
   next.artifacts.finalManimCodePath = currentPath;
+  if (meta.timeline) next.artifacts.timelineJson = await writeArtifactJson(runId, "phase4.timeline.json", meta.timeline);
   if (video) {
     next.artifacts.renderedVideoPath = video;
     next.artifacts.lastSilentVideoPath = video;
   }
-
   await saveArtifacts(runId, next);
 
   return meta;
@@ -707,6 +781,52 @@ async function phase7(runId: string): Promise<void> {
   next.artifacts.readmePath = readmePath;
 
   await saveArtifacts(runId, next);
+
+  const silent = next.artifacts.lastSilentVideoPath ?? next.artifacts.renderedVideoPath;
+  if (silent) {
+    const timeline = next.artifacts.timelineJson
+      ? TimelineSchema.parse(await readJson<unknown>(next.artifacts.timelineJson))
+      : null;
+    await burnCaptions(runId, storyboardParsed, silent, timeline);
+  }
+}
+
+/** Timeline from storyboard durations, for older renders that did not record one. */
+function plannedTimeline(storyboard: StoryboardOutput): Pick<Timeline, "frames"> {
+  let t = 0;
+  return {
+    frames: storyboard.map((f) => {
+      const frame = { frameId: f.frameId, planned: f.durationSeconds, start: t, end: t + f.durationSeconds };
+      t += f.durationSeconds;
+      return frame;
+    })
+  };
+}
+
+/** Burns the narration as subtitles into the silent render (the free tier's "voice"). */
+async function burnCaptions(
+  runId: string,
+  storyboard: StoryboardOutput,
+  silentVideo: string,
+  timeline: Pick<Timeline, "frames"> | null
+): Promise<void> {
+  const cues = buildCaptionCues(storyboard, timeline ?? plannedTimeline(storyboard));
+  const srtPath = await writeArtifact(runId, "captions.srt", toSrt(cues));
+  const outPath = path.join(runDir(runId), "video_captioned.mp4").replaceAll("\\", "/");
+  await runInSandboxOrThrow({
+    tool: "ffmpeg",
+    label: "burn-captions",
+    workDir: runDir(runId),
+    timeoutMs: 10 * 60 * 1000,
+    args: burnCaptionsArgs(hostPath(silentVideo), path.basename(srtPath), hostPath(outPath))
+  });
+  const next = await loadRunState(runId);
+  next.artifacts.captionsPath = srtPath;
+  next.artifacts.captionedVideoPath = outPath;
+  next.artifacts.captionsSourceVideo = silentVideo;
+  next.artifacts.renderedVideoPath = outPath;
+  await saveArtifacts(runId, next);
+  console.log(`[Captions] ${cues.length} caption(s) burned into ${outPath}`);
 }
 
 async function phase9(runId: string): Promise<void> {
@@ -714,7 +834,10 @@ async function phase9(runId: string): Promise<void> {
   if (!state.artifacts.voiceoverScriptPath) throw new Error("Missing voiceover script.");
 
   // Use lastSilentVideoPath to avoid in-place edit errors or audio stacking
-  const sourceVideoPath = state.artifacts.lastSilentVideoPath || state.artifacts.renderedVideoPath;
+  const silent = state.artifacts.lastSilentVideoPath || state.artifacts.renderedVideoPath;
+  const captionsCurrent =
+    state.artifacts.captionedVideoPath && state.artifacts.captionsSourceVideo === state.artifacts.lastSilentVideoPath;
+  const sourceVideoPath = captionsCurrent ? state.artifacts.captionedVideoPath : silent;
   if (!sourceVideoPath) throw new Error("Missing rendered video.");
 
   const script = await readFile(state.artifacts.voiceoverScriptPath, "utf-8");
@@ -902,20 +1025,29 @@ async function phase8(runId: string, userPrompt: string): Promise<void> {
         userPrompt,
         storyboard,
         state.artifacts.renderedVideoPath,
-        lastError
+        lastError,
+        { context: curriculumContext(state.input.curriculum) }
       );
 
       // Save refined code
       const filename = `refined_manim_${refinedCount}_att_${attempt}.py`;
       refinedPath = await writeArtifact(runId, filename, refinedCode);
 
+      // Dry run first: a broken script goes straight back with its errors, no render.
+      const probe = await runManimProbe({ scriptPath: refinedPath, mediaDir });
+      const verdict = assessProbe(probe);
+      if (verdict.errors.length > 0) {
+        throw new Error(`The modified script fails its checks:\n${formatForRepair(verdict.errors)}`);
+      }
+
       // Render refined video
+      const quality = finalRenderQuality();
       meta = await runManimRenderExecutor(
-        { scriptPath: refinedPath, sceneName: "StoryboardScene", quality: "high", mediaDir },
-        { retries: 0 }
+        { scriptPath: refinedPath, sceneName: "StoryboardScene", quality, mediaDir },
+        { retries: 0, timeoutMs: 20 * 60 * 1000 }
       );
 
-      const expectedPosix = path.join(mediaDir, "videos", `refined_manim_${refinedCount}_att_${attempt}`, "1080p60", "StoryboardScene.mp4").replaceAll("\\", "/");
+      const expectedPosix = renderedVideoFor(mediaDir, refinedPath, quality);
       video = (await stat(expectedPosix).then(() => expectedPosix).catch(() => undefined)) ??
         (await findLatestFileRecursive(mediaDir, ".mp4") || undefined);
 
@@ -946,6 +1078,15 @@ async function phase8(runId: string, userPrompt: string): Promise<void> {
 
   // Save metadata
   await writeArtifactJson(runId, `refined_render_${refinedCount}.json`, meta);
+  if (meta?.timeline) {
+    next.artifacts.timelineJson = await writeArtifactJson(runId, `refined_timeline_${refinedCount}.json`, meta.timeline);
+  }
 
   await saveArtifacts(runId, next);
+
+  // Captions follow the new render.
+  if (video) {
+    const timeline = meta?.timeline ? TimelineSchema.parse(meta.timeline) : null;
+    await burnCaptions(runId, StoryboardOutputSchema.parse(storyboard), video, timeline);
+  }
 }

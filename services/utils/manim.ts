@@ -2,6 +2,47 @@
  * Utility functions for Manim script post-processing and normalization.
  */
 
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+let latexCache: boolean | null = null;
+
+/**
+ * Whether renders can use LaTeX (MathTex). Always true in the docker sandbox (the
+ * image ships TeX Live). In local mode Python is asked, using the same check the
+ * component library uses (a real test compile, cached per install).
+ * VV_LATEX=1/0 forces the answer.
+ */
+export function renderLatexAvailable(): boolean {
+    const forced = process.env.VV_LATEX?.trim().toLowerCase();
+    if (forced === "1" || forced === "true") return true;
+    if (forced === "0" || forced === "false") return false;
+    if (process.env.VV_SANDBOX_MODE === "docker") return true;
+    if (latexCache !== null) return latexCache;
+    const pyDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "python", "manim_renderer");
+    const r = spawnSync(process.env.PYTHON || "python",
+        ["-c", "from vv_components.tex import latex_available; print(latex_available())"],
+        { cwd: pyDir, encoding: "utf-8", timeout: 120_000, windowsHide: true });
+    latexCache = r.status === 0 && r.stdout.trim() === "True";
+    return latexCache;
+}
+
+/** True when the script uses the component library (it handles missing LaTeX itself). */
+export function usesComponentLibrary(code: string): boolean {
+    return /^\s*from\s+vv_components\s+import\b/m.test(code);
+}
+
+/**
+ * Last step before a generated script is saved: scripts built on vv_components are
+ * left as they are; older plain-Manim scripts lose their LaTeX only when the render
+ * target has none.
+ */
+export function prepareScriptForRender(code: string): string {
+    if (usesComponentLibrary(code) || renderLatexAvailable()) return code;
+    return normalizeToNoTex(code);
+}
+
 /**
  * Normalizes a Manim script to be "LaTeX-free" by forcing Pango-based Text 
  * components and disabling TeX-based defaults.

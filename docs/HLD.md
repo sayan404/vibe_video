@@ -1,7 +1,9 @@
 # Vibe Video: High-Level Design (fault-tolerant, credit-based, async, AI-routed)
 
-Status: **design only**. Nothing here is implemented yet.
+Status: milestones 1-4 are built (models + metering, render sandbox, database + graph engine, quality foundation); the rest is design (section 10).
 This document supersedes the hosting, model and architecture sections of `DEPLOYMENT_PLAN.md`. That file's code-change checklist and security checklist still apply.
+
+Product focus: **AI explainer videos for school students, starting with Math and Physics for classes 6-12 on the CBSE, ICSE and West Bengal boards** (WBBSE for classes 6-10, WBCHSE for 11-12). Chemistry comes next, then Biology and classes 1-5 (they need an illustrated visual style).
 
 Goals:
 
@@ -21,9 +23,11 @@ Goals:
 
 | Topic | Decision |
 |---|---|
+| Product focus | **School education only: Math + Physics, classes 6-12.** Boards: **CBSE, ICSE, West Bengal (WBBSE / WBCHSE)**. Every video is planned for a board, class, subject and chapter |
+| Voice | **Optional, after the video is made**, as its own step: choose a language, then an AI voice or the user's own recorded voice (section 5, "Voice and languages"). Free videos have no voice, only on-screen captions |
 | Payments | **Razorpay** (UPI, cards, netbanking) |
 | Pricing | Credits charged = **3 × actual AI cost** (Claude tokens + TTS), metered per call. **Prices exclude 18% GST**, which is added at checkout |
-| Free tier | **1 free video** (60 s, 720p, watermark). **Watch in the app only: no download, no share link.** After that the user must buy credits |
+| Free tier | **1 free video** (60 s, 720p, watermark, **no voice: captions only**). **Watch in the app only: no download, no share link.** After that the user must buy credits |
 | Paid limits | 5 min, 1080p, no watermark, 3 runs at once, download + share link |
 | Retention | **Unlimited** for final videos (free and paid) |
 | Plan review | **Yes.** Users see, edit and approve the scene plan before the build is charged |
@@ -249,17 +253,49 @@ flowchart LR
 8. **Fix memory.** Successful fixes are stored as *(error signature → change)* and offered for matching errors. Recurring ones are promoted into the pitfalls list.
 9. **Progressive output.** Scene previews appear live on the progress page. Refinements re-run only the affected scenes' sub-graphs.
 
-### 3.5 Evaluation set (4-5 prompts)
+#### As built (milestone 4)
 
-A small fixed set, chosen so that every major route is exercised:
+These run inside today's fixed pipeline; milestone 5 turns them into routes.
 
-| # | Prompt | Exercises |
-|---|---|---|
-| 1 | "Explain the Pythagorean theorem in 60 seconds" | `scene.math`, `scene.diagram`, template |
-| 2 | "What is a derivative? Show it as the slope of a curve" | `scene.graph`, narration timing |
-| 3 | "How does binary search work?" | `scene.code`, `scene.diagram` |
-| 4 | "How does photosynthesis work, for 10-year-olds" | `research`, `scene.diagram`, audience level |
-| 5 | "explain gravity" (deliberately vague) | `intake` clarification, planner choices |
+- **Curriculum on every run.** The run input has `curriculum: {board, classLevel, subject, chapter?}` (CBSE, ICSE/ISC, WBBSE 6-10, WBCHSE 11-12; Math, Physics). The New Run form asks for it; the audience level follows the class. Every AI step gets the same context block (`services/curriculum`): syllabus, notation, SI units, Indian examples, English on screen.
+- **Narration budget and timing.** The storyboard prompt gets a word budget for the target length at 150 words per minute (`VV_NARRATION_WPM`). Narration more than 15% over budget is sent back once for trimming. Each frame then lasts its narration time plus a 1.2 s beat (`services/pipeline/timing.ts`). Frame durations are no longer guessed.
+- **Scene contract.** Scripts extend `VVScene` from `vv_components`. Each frame is `# Frame N: Title`, `self.begin_frame(N, seconds)`, the animations, then `self.end_frame()`. `end_frame` waits out unused time, fades the frame out, and records real timings, still time and layout issues in a timeline JSON.
+- **Component library** (`python/manim_renderer/vv_components`, tested; the first 10 for the launch subjects):
+  - `TitleCard` / `Header`
+  - `StepEquation`
+  - `NumberLineDiagram`
+  - `FractionBar`
+  - `LabeledTriangle` (right-angle and angle marks)
+  - `FunctionGraph` (moving tangent)
+  - `ForceArrow` / `FreeBodyDiagram`
+  - `LensRayDiagram` and `RefractionDiagram`
+  - `FormulaBox`
+  - `CaptionBar`
+- **Layout grid.** Zones `TITLE`, `MAIN`, `LEFT_ZONE`, `RIGHT_ZONE` and `CAPTION`. The bottom strip (y < -3) is reserved for subtitles; `fit_in` and `place_in` fit content into zones.
+- **Knowledge pack** (`services/knowledge/manim-knowledge.md`). It covers the contract, timing rules, layout grid, component API, Manim 0.19 pitfalls and teaching style. It is sent as a cached system prompt to codegen, repair, refinement and snippets, so it is byte-identical across runs. A test checks that it documents exactly the components the package exports.
+- **Lint and dry-run probe.** Before any render, the script is linted (AST checks: imports, unknown names, getters without parentheses, unknown rate functions, frame contract). It is then run with `skip_animations`, which draws nothing and takes seconds. The probe reports exceptions with the script line, off-screen objects, overlapping text, objects in the subtitle strip, frames overrunning their narration, and still time.
+- **Repair loop in phase 4.**
+  - Probe errors and render failures go to repair, at most `VV_MAX_REPAIRS` (5).
+  - Quality problems get at most `VV_MAX_QUALITY_REPAIRS` (1). Quality problems are still time over 30% (`VV_MAX_STATIC_SHARE`), a still stretch over 6 s, overruns over 1 s, or layout issues.
+  - If a quality repair breaks the script, the last clean script is rendered.
+  - The repair prompt shows numbered lines.
+- **LaTeX.** The render image always has it (`VV_LATEX=1`). Locally, `latex_available()` test-compiles once and caches the result, because some installs have `latex` and `dvisvgm` but cannot convert. Without LaTeX, `vv_components` swaps `MathTex`/`Tex` for a Unicode text version (`\frac{1}{2}` → `1/2`, `x^2` → `x²`). The old `normalizeToNoTex` now runs only on legacy scripts, and only when LaTeX is missing.
+- **Final render at 720p30** (`VV_FINAL_QUALITY=medium`). The probe replaces low-quality draft renders. The probe and the render share the LaTeX cache.
+- **Burned-in captions** (phase 7, and again after a refinement). Narration is split into cues of up to two lines and timed from the render's real frame times. ffmpeg (libass) burns them into the subtitle strip. Phase 9 adds audio on top of the captioned video when it is current.
+- **Cost switches for the eval.** `VV_SNIPPETS=off` skips phase 3.5, and `VV_CLAUDE_MODEL_CODEGEN` switches the codegen model.
+- **Tests.** `npm test` runs 16 TypeScript tests; `npm run test:py` runs 46 Python tests (components, layout, lint, probe). A no-AI end-to-end run (probe, 720p render, captions) passed in both local and docker sandbox modes.
+
+### 3.5 Evaluation set (5 prompts)
+
+A small fixed set of real syllabus topics, chosen so that every board, both subjects, the class range and every major route are exercised:
+
+| # | Board / class / subject | Prompt | Exercises |
+|---|---|---|---|
+| 1 | CBSE, class 6, Math | "Adding fractions with unlike denominators" | number line, fraction bars, step-by-step working |
+| 2 | ICSE, class 10, Math | "Pythagoras theorem and its converse" | geometry, `scene.math`; compare with the first measured video |
+| 3 | CBSE, class 9, Physics | "Newton's second law: F = ma, with a velocity-time graph" | vectors, `scene.graph`, units |
+| 4 | WBCHSE, class 12, Math | "Derivative as the slope of the tangent" | function plot, moving tangent, limits |
+| 5 | (none given) | "explain refraction" (deliberately vague) | `intake` asks for board and class; ray diagrams |
 
 Tracked for each prompt:
 - Success without degradation.
@@ -269,6 +305,22 @@ Tracked for each prompt:
 - A quick manual 1-5 rating of the video.
 
 The set runs on demand before any change to prompts, routes, models or components, because each run spends real API credits.
+
+How to run it (`services/eval`):
+- `npm run eval -- --list` shows the cases and the variants.
+- `npm run eval -- --variant <name>` prints the plan and the estimated cost (about $0.8 per case) and spends nothing.
+- Spending is capped at $2 for a whole eval. That is the ceiling; `--max-usd` can only lower it.
+  - Each case's run budget is set to what is left, minus a $0.50 reserve for one step overshoot.
+  - Cases that no longer fit are skipped.
+  - Without `--cases`, only two cases run: CBSE 6 fractions and CBSE 9 Newton's second law.
+- Adding `--yes` runs it. It needs `DATABASE_URL` and API keys.
+- Variants:
+  - `baseline`
+  - `sonnet-codegen`
+  - `no-snippets`
+  - `sonnet-no-snippets`
+- Each run writes `evals/results/<time>-<variant>.json` and `.md`. They record per case: cost (USD, credits, by phase), cache hit rate, video length against target, still share, longest still, layout issues, repairs and wall time. They also include a reviewer checklist per video for the manual rating.
+- The milestone 4 cost experiments (Sonnet codegen, dropping the snippets step) are decided from these reports. The eval has not been run yet.
 
 ### 3.6 Durable engine for a dynamic graph
 
@@ -369,6 +421,7 @@ Engine rules:
 - **1 credit = ₹1** (placeholder unit).
 - **Charge = 3 × actual AI cost**, where AI cost = Claude tokens (from `usage` × the price table) + Deepgram.
   - The USD→INR rate is a config value, stored on each run.
+- **First measurement (2026-12-11):** one 1-minute video (Pythagoras, beginner) cost **$0.63 = ₹57 = 172 credits**. 77% of it was code generation on Opus. That video also ran 102 s instead of 60 s and stood still for about 70 s of it (fixed by milestone 4). Re-measure after milestone 4 before fixing pack prices: the ₹99 Starter pack below doesn't yet cover one 1-minute video.
 - **Credit packs are data, not code.** They live in a `credit_packs` table (id, name, price in paise, credits, active, sort order) and can be changed from the admin page without a deploy.
   - Checkout always reads the price from the table, never from the browser.
   - A purchase stores the pack's price and credits as they were at that moment, so later price changes never alter past receipts.
@@ -392,6 +445,7 @@ Engine rules:
 |---|---|---|
 | Videos | **1 free video** per verified account | Unlimited while credits last |
 | Max duration / quality | 60 s, 720p, watermark | 5 min, 1080p, no watermark |
+| Voice | **None** (on-screen captions) | Optional add-on after the video: AI voice or own voice, in a chosen language (credit-charged) |
 | Watch | In the app only (stream) | In the app |
 | Download | **No** | Yes |
 | Share link | **No** | Yes (public page, revocable) |
@@ -630,6 +684,20 @@ sequenceDiagram
   - Behind an `EmailProvider` interface, so moving to Resend or SES with your own domain later is a config change.
 - **Links.** Emails link to the app page, which requires login. Paid users get a *Download* button (short-lived R2 signed URL) and *Share* (revocable public page). Free users get the in-app player only.
 
+### Voice and languages (milestone 7)
+
+Voice is an optional step after the video is made; free videos have none (captions only).
+
+1. **Choose a language.** English, Hindi, Bengali to start. Claude translates the narration and the on-screen text; the video is re-rendered with the translated text (the render image gets Noto fonts for Indic scripts).
+2. **Choose a voice:**
+   - **AI voice:** text-to-speech in that language. Deepgram (current) is mainly English, so a provider with Indian languages is chosen in milestone 7 (candidates: Azure, Google Cloud TTS, Sarvam AI).
+   - **Own voice:** the user reads the script scene by scene in a teleprompter view in the browser.
+     - Speech-to-text with word timings compares the recording to the script and flags missed or garbled words; the user re-records only that sentence.
+     - Noise reduction and loudness levelling with ffmpeg.
+     - Correcting pronunciation *in the user's voice* needs voice cloning (for example ElevenLabs); it comes later, with a consent check (the user reads a consent sentence live), because a cloned voice can be abused.
+3. **Timing follows the voice.** Each scene's length is set from the real audio timings and the scene is re-rendered, so the picture never stands still while the voice talks. Small differences (under about 10%) can instead be absorbed with ffmpeg's tempo filter without changing pitch.
+4. **Charged** at 3x the AI and TTS cost, like everything else.
+
 ---
 
 ## 6. Fault-tolerance matrix
@@ -740,14 +808,15 @@ sequenceDiagram
 | 4 | Quality foundation | Knowledge packs, component library (first 10), layout grid, lint + layout probe, 4-5 prompt eval set | 4-5 d |
 | 5 | AI orchestration | Capability registry, `intake`, `plan` (graph output), plan review UI, `narrate`, `scene.*` routes, `check` / `preview` / `qa` / `fix`, supervisor + patch actions, fix memory, degradation | 6-8 d |
 | 6 | Async UX | SSE with live graph and scene previews, outbox notifier (Gmail SMTP), emails, signed streams / downloads, share links | 2-3 d |
-| 7 | Auth + credits + Razorpay | Auth.js, free-video grant, ledger, plan charge / reserve / settle, tier limits, Razorpay orders (GST) + verify + webhooks + reconciliation | 4 d |
-| 8 | Deploy | Oracle VM, compose with limits, Cloudflare Tunnel, backups + WAL, alerts, admin page | 2-3 d |
+| 7 | Voice and languages | Optional voice after the video: language choice + translation, AI voice (Indic TTS), own-voice recording with script check and clean-up, timing from the audio (section 5) | 5-7 d |
+| 8 | Auth + credits + Razorpay | Auth.js, free-video grant, ledger, plan charge / reserve / settle, tier limits, Razorpay orders (GST) + verify + webhooks + reconciliation | 4 d |
+| 9 | Deploy | Oracle VM, compose with limits, Cloudflare Tunnel, backups + WAL, alerts, admin page | 2-3 d |
 
-Total: about 6 weeks for one developer.
+Total: about 7-8 weeks for one developer. Milestones 1-4 are done (milestone 4's eval is built but not yet run).
 
 ## 11. Still open
 
-1. **Final pack prices.** Standard packs are seeded (section 4.1) and editable from the admin page; tune them once real cost per video is measured.
+1. **Final pack prices.** Standard packs are seeded (section 4.1) and editable from the admin page. The first video cost 172 credits, so re-measure with the milestone 4 eval (`npm run eval -- --yes`) and then set them.
 2. **Real GSTIN.** A dummy (`29ABCDE1234F1Z5`) is used until then; live payments stay blocked until it is replaced. Confirm with your accountant.
 
 The detailed technical design of the orchestration (routing, context management, step tracking, supervision) is in [`ORCHESTRATION.md`](ORCHESTRATION.md).

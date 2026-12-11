@@ -2,7 +2,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { generateText, type ClaudeImage } from "../llm/claude.js";
-import { normalizeToNoTex } from "../utils/manim.js";
+import { prepareScriptForRender } from "../utils/manim.js";
+import { manimKnowledge } from "../knowledge/index.js";
 import { sampleFrames } from "../utils/videoFrames.js";
 
 export interface RefinementOptions {
@@ -10,6 +11,8 @@ export interface RefinementOptions {
     model?: string;
     /** Stills sampled from the current render as visual context (default 8). */
     frameCount?: number;
+    /** Curriculum/audience block (see services/curriculum). */
+    context?: string;
 }
 
 const __filename = fileURLToPath(import.meta.url);
@@ -35,7 +38,8 @@ export async function runVideoRefinement(
         .replace("{{currentCode}}", () => currentCode)
         .replace("{{userPrompt}}", () => userPrompt)
         .replace("{{storyboardJson}}", () => JSON.stringify(storyboard, null, 2))
-        .replace("{{lastError}}", () => errorContext);
+        .replace("{{lastError}}", () => errorContext)
+        .replace("{{curriculumContext}}", () => options.context ?? "");
 
     console.log(`[VideoRefinement] Prompting Claude for changes: "${userPrompt}"`);
 
@@ -51,6 +55,7 @@ export async function runVideoRefinement(
     }
 
     let modelText = await generateText({
+        cachedSystem: manimKnowledge(),
         prompt: fullTextPrompt,
         images,
         model: options.model,
@@ -62,5 +67,5 @@ export async function runVideoRefinement(
         modelText = modelText.replace(/^```[a-zA-Z0-9_-]*\s*/m, "").replace(/```$/m, "").trim();
     }
 
-    return normalizeToNoTex(modelText);
+    return prepareScriptForRender(modelText);
 }

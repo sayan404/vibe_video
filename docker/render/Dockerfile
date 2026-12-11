@@ -35,6 +35,11 @@ RUN groupadd --gid 10001 sandbox \
  && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin sandbox
 
 COPY render_entrypoint.py /opt/vv/render_entrypoint.py
+COPY vv_components /opt/vv/vv_components
+
+# Generated scenes import vv_components; LaTeX is installed, so MathTex is used as is.
+ENV PYTHONPATH=/opt/vv \
+    VV_LATEX=1
 
 USER 10001:10001
 WORKDIR /work

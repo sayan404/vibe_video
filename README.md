@@ -90,16 +90,19 @@ Open [http://localhost:3000](http://localhost:3000).
 
 ### Generating a Video
 1.  Go to the dashboard.
-2.  Click **"New Run"**.
-3.  Enter a topic (e.g., "Binary Search", "Photosynthesis").
-4.  The pipeline will execute phases sequentially:
-    - **Phase 1**: Research
-    - **Phase 2**: Storyboard
-    - **Phase 3**: CodeGen
-    - **Phase 4**: Render (Self-Healing active)
-    - **Phase 5**: Critique
-    - **Phase 6**: Iteration (if needed)
-    - **Phase 7**: Export
+2.  Enter a topic and pick the board, class and subject (Math or Physics, classes 6-12; CBSE, ICSE/ISC, WBBSE, WBCHSE). The chapter is optional.
+3.  The pipeline runs these steps:
+    - **Phase 1**: Research (within the class syllabus)
+    - **Phase 2**: Storyboard; the narration is budgeted for the target length, and each frame lasts as long as its narration
+    - **Phase 3.5**: Per-frame snippets (optional, `VV_SNIPPETS=off` skips it)
+    - **Phase 3**: CodeGen, using the component library and the cached knowledge pack
+    - **Phase 4**: Dry-run probe (lint, crashes, layout, timing), repair, then the final render at 720p30
+    - **Phase 7**: Export and burned-in captions
+    - **Phase 9**: Voiceover
+
+### Tests and eval
+- `npm test`: TypeScript unit tests. `npm run test:py`: component library, lint and probe tests (Python + Manim).
+- `npm run eval -- --list` / `npm run eval -- --variant baseline`: the 5-prompt curriculum eval. Without `--yes` it only prints the plan and estimated cost; with `--yes` it runs real generations (costs money) and writes a report to `evals/results/`.
 
 ## Project Structure
 
@@ -114,10 +117,14 @@ Open [http://localhost:3000](http://localhost:3000).
   - `orchestrator/`: The graph engine: steps and their order (`graph.ts`), run state and queue in Postgres (`store.ts`), the worker with leases, retries and watchdog (`executor.ts`).
   - `db/`: Postgres connection and migrations.
   - `sandbox/`: Runs renders and ffmpeg (local, or in a per-run Docker container).
-- `python/`: Manim renderer entrypoint.
+  - `curriculum/`: Boards, classes, subjects and the context block every AI step gets.
+  - `knowledge/`: The scene authoring guide (cached system prompt for codegen, repair and refinement).
+  - `eval/`: The curriculum eval set and runner.
+- `python/manim_renderer/`: Render entrypoint (render and `--probe` modes) and `vv_components`, the tested component library, layout grid, `VVScene` frame timing, lint and dry-run probe.
 - `runs/`: Output artifacts for every run (git-ignored).
 
 ## Troubleshooting
 
-- **Manim Render Error**: The pipeline has a self-healing loop (Phase 4). Check `runs/<id>/phase4.repair.log` or the dashboard status.
+- **Manim Render Error**: Phase 4 probes and repairs the script before rendering. Check `runs/<id>/phase4.log.json` and the `phase4.probe.*.json` reports, or the dashboard status.
+- **Formulas show as plain text locally**: LaTeX was not found or cannot convert to SVG (the probe tests a real compile). The docker sandbox always has LaTeX.
 - **FFmpeg not found**: Ensure `ffmpeg` is in your system PATH.

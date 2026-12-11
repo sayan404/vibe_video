@@ -16,7 +16,7 @@ import { generateText, type ClaudeImage, type ImageMediaType } from "../llm/clau
 import { z } from "zod";
 import { readFile, writeFile } from "node:fs/promises";
 import { StoryboardOutputSchema, type StoryboardOutput, type StoryboardFrame } from "../nanobanana/storyboard.js";
-import { normalizeToNoTex } from "../utils/manim.js";
+import { manimKnowledge } from "../knowledge/index.js";
 
 // Schema for identifying complex scenes
 export const ComplexSceneIdentificationSchema = z.object({
@@ -45,6 +45,8 @@ export interface ComplexAnimationOptions {
     model?: string;
     outputPath?: string;
     signal?: AbortSignal;
+    /** Curriculum/audience block (see services/curriculum). */
+    context?: string;
 }
 
 
@@ -69,25 +71,26 @@ async function loadImageAsBase64(imagePath: string): Promise<{ data: string; mim
     }
 }
 
-function buildSnippetPrompt(frame: StoryboardFrame): string {
-    return `You are a Manim expert. Generate a STANDALONE, REUSABLE Manim code snippet for the following frame.
-
+function buildSnippetPrompt(frame: StoryboardFrame, context?: string): string {
+    return `You are a Manim expert following the scene authoring guide (system prompt). Generate a helper method with the animations for ONE frame of a VVScene.
+${context ? `\n${context}\n` : ""}
 **FRAME CONTEXT:**
 - Frame ID: ${frame.frameId}
 - Scene Title: ${frame.sceneTitle}
 - Visual Elements: ${frame.visualElements.join(", ")}
 - On-Screen Text: ${frame.onScreenText.join(", ") || "(none)"}
 - Animation Intent: ${frame.animationIntent}
-- Duration: ${frame.durationSeconds} seconds
+- Narration: ${frame.voiceoverScript}
+- Duration: ${frame.durationSeconds} seconds (narration time)
 
 **REQUIREMENTS:**
 1. Output ONLY valid Python Manim code (no markdown, no explanations)
-2. Create a helper function or method named \`frame_${frame.frameId}\` that takes \`self\` as an argument.
-3. Incorporate the visual elements and labels described.
-4. If an image is provided, use it as the primary layout and composition reference.
-5. Include the \`self.wait(${frame.durationSeconds})\` call at the end of the helper.
-6. DO NOT use LaTeX/MathTex - use \`Text()\` only for all text.
-7. Use descriptive variable names and basic inline comments.
+2. Define a method named \`frame_${frame.frameId}(self)\` containing only this frame's animations: no begin_frame/end_frame calls, no final wait or FadeOut (the caller adds them).
+3. Incorporate the visual elements and labels described, using vv_components components where they fit.
+4. If an image is provided, use it as a layout reference.
+5. The animations' run_times should add up to about 80% of ${frame.durationSeconds} seconds, timed to the narration.
+6. Use Formula/MathTex with raw-string LaTeX for math, Text for words.
+7. Use descriptive variable names.
 
 **OUTPUT FORMAT:**
 Return ONLY the Python code for the helper function. No markdown fences.
@@ -112,7 +115,7 @@ export async function runComplexAnimationGenerator(
     for (const frame of storyboard) {
         console.log(`[ComplexAnimationGenerator] Generating snippet for Frame ${frame.frameId}...`);
 
-        const textPrompt = buildSnippetPrompt(frame);
+        const textPrompt = buildSnippetPrompt(frame, options.context);
         const images: ClaudeImage[] = [];
 
         if (frame.imagePath) {
@@ -128,6 +131,7 @@ export async function runComplexAnimationGenerator(
 
         try {
             const modelText = await generateText({
+                cachedSystem: manimKnowledge(),
                 prompt: textPrompt,
                 images,
                 model: options.model,
@@ -140,7 +144,8 @@ export async function runComplexAnimationGenerator(
                 continue;
             }
 
-            const snippet = normalizeToNoTex(stripCodeFences(modelText));
+            // Snippets are only context for codegen, whose output is post-processed.
+            const snippet = stripCodeFences(modelText);
 
             snippets.push({
                 frameId: frame.frameId,
@@ -172,10 +177,9 @@ export function formatSnippetsAsContext(snippets: ComplexAnimationOutput): strin
     if (snippets.length === 0) return "";
 
     return `
-**PRE-GENERATED ANIMATION SNIPPETS**
-The following helper code snippets have been pre-generated for complex scenes.
-You SHOULD incorporate these snippets into your main Scene class.
-Copy them as helper methods or integrate their logic directly.
+**PRE-GENERATED ANIMATION SNIPPETS (ideas)**
+Helper methods drafted per frame. Reuse what is correct, but the scene contract and the
+authoring guide take precedence (each frame still needs begin_frame/end_frame in construct()).
 
 ${snippets.map(s => `
 ### SNIPPET FOR FRAME ${s.frameId}: ${s.sceneTitle}
