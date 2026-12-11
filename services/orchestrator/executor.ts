@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { backoffMs, classifyError, shouldRetry } from "./errors.js";
 import type { QueueName } from "./graph.js";
-import { claimNext, completeNode, failNode, renewLease, sweep, type ClaimedNode } from "./store.js";
+import { claimNext, completeNode, failNode, renewLease, sweep, type ClaimedNode, type GraphPatch } from "./store.js";
 
 /**
  * Executor: claims ready steps from the nodes table, runs their handlers, and records
@@ -20,7 +20,8 @@ import { claimNext, completeNode, failNode, renewLease, sweep, type ClaimedNode 
  *   after scheduling work, unless idlePollMs is set.
  */
 
-export type NodeHandler = (node: ClaimedNode) => Promise<void>;
+/** Runs one step. A planned run's step may return a graph patch, applied when the step completes. */
+export type NodeHandler = (node: ClaimedNode) => Promise<void | GraphPatch | null>;
 
 export interface WorkerOptions {
   handlers: Record<string, NodeHandler>;
@@ -219,8 +220,8 @@ export class PipelineWorker {
       const handler = this.opts.handlers[node.route];
       if (!handler) throw new Error(`No handler for route "${node.route}".`);
       console.log(`[Worker] ${label} started.`);
-      await handler(node);
-      const recorded = await persist(`${label} success`, () => completeNode(node));
+      const patch = await handler(node);
+      const recorded = await persist(`${label} success`, () => completeNode(node, patch || null));
       if (recorded === false) console.warn(`[Worker] ${label} finished, but the step was rescheduled meanwhile; result kept, state unchanged.`);
       else if (recorded) console.log(`[Worker] ${label} succeeded.`);
     } catch (err) {

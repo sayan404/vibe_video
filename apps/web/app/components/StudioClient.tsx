@@ -1,0 +1,561 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { useRouter } from "next/navigation";
+import { BOARDS, type Curriculum } from "./RunClient";
+
+/**
+ * Planned runs (milestone 5): ask -> plan -> review -> build scene by scene -> deliver
+ * -> refine. Progress is polled every 2.5 s (live updates arrive in milestone 6).
+ */
+
+type Board = Curriculum["board"];
+type Subject = Curriculum["subject"];
+
+const ROUTES = [
+  ["scene.template", "Template (no code, most reliable)"],
+  ["scene.math", "Math / equations"],
+  ["scene.graph", "Graph / plot"],
+  ["scene.diagram", "Diagram (physics, geometry)"],
+  ["scene.code", "Code walkthrough"],
+  ["scene.3d", "3D"],
+  ["scene.custom", "Custom animation"],
+] as const;
+
+const STAGE_LABEL: Record<string, string> = {
+  UNDERSTANDING: "Reading your request",
+  NEEDS_INPUT: "A question for you",
+  PLANNING: "Planning the scenes",
+  AWAITING_APPROVAL: "Review the plan",
+  BUILDING: "Building scenes",
+  DELIVERING: "Putting the video together",
+  COMPLETED: "Ready",
+  FAILED: "Failed",
+  DISCARDED: "Discarded",
+  CANCELLED: "Cancelled",
+};
+
+const C = {
+  border: "#222",
+  soft: "#a1a1a1",
+  ok: "#22c55e",
+  warn: "#f59e0b",
+  bad: "#ef4444",
+  run: "#a855f7",
+};
+
+const card: CSSProperties = { borderRadius: 20, padding: 24 };
+const input: CSSProperties = {
+  width: "100%", background: "rgba(0,0,0,0.35)", color: "#eee", border: `1px solid ${C.border}`,
+  borderRadius: 12, padding: "10px 12px", fontSize: 14, fontFamily: "inherit",
+};
+const label: CSSProperties = { fontSize: 12, fontWeight: 700, color: C.soft, textTransform: "uppercase", letterSpacing: "0.08em" };
+
+function Button(props: {
+  onClick?: () => void; children: ReactNode; kind?: "primary" | "ghost" | "danger"; disabled?: boolean; type?: "submit" | "button";
+}) {
+  const kind = props.kind ?? "ghost";
+  const style: CSSProperties = {
+    padding: "10px 18px", borderRadius: 12, fontWeight: 700, fontSize: 14, cursor: props.disabled ? "not-allowed" : "pointer",
+    opacity: props.disabled ? 0.5 : 1, border: `1px solid ${kind === "danger" ? "#4a1d1d" : C.border}`,
+    background: kind === "primary" ? "#fff" : "rgba(255,255,255,0.03)", color: kind === "primary" ? "#000" : kind === "danger" ? "#f87171" : "#eee",
+  };
+  return <button type={props.type ?? "button"} style={style} onClick={props.onClick} disabled={props.disabled}>{props.children}</button>;
+}
+
+async function post(url: string, body: unknown = {}): Promise<unknown> {
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data as { error?: string }).error ?? `HTTP ${res.status}`);
+  return data;
+}
+
+function words(s: string): number {
+  return s.trim() ? s.trim().split(/\s+/).length : 0;
+}
+
+// ---- create ---------------------------------------------------------------------------
+
+export function StudioCreateForm() {
+  const router = useRouter();
+  const [request, setRequest] = useState("");
+  const [board, setBoard] = useState<Board>("CBSE");
+  const [classLevel, setClassLevel] = useState(9);
+  const [subject, setSubject] = useState<Subject>("math");
+  const [seconds, setSeconds] = useState(90);
+  const [voice, setVoice] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const classes = useMemo(() => {
+    const [lo, hi] = BOARDS.find((b) => b.id === board)!.classes;
+    return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
+  }, [board]);
+
+  useEffect(() => {
+    if (!classes.includes(classLevel)) setClassLevel(classes[0]!);
+  }, [classes, classLevel]);
+
+  async function submit() {
+    setBusy(true);
+    setError(null);
+    try {
+      const { runId } = (await post("/api/studio", {
+        request, seconds, voice, curriculum: { board, classLevel, subject },
+      })) as { runId: string };
+      router.push(`/studio/${runId}`);
+    } catch (e) {
+      setError(String(e instanceof Error ? e.message : e));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div style={{ display: "grid", gap: 18 }}>
+      <div style={{ display: "grid", gap: 8 }}>
+        <span style={label}>What should the video explain?</span>
+        <textarea style={{ ...input, minHeight: 96 }} value={request} onChange={(e) => setRequest(e.target.value)}
+          placeholder="e.g. Why the sum of angles in a triangle is 180 degrees, with a paper-folding proof" />
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12 }}>
+        <Field name="Board">
+          <select style={input} value={board} onChange={(e) => setBoard(e.target.value as Board)}>
+            {BOARDS.map((b) => <option key={b.id} value={b.id}>{b.label}</option>)}
+          </select>
+        </Field>
+        <Field name="Class">
+          <select style={input} value={classLevel} onChange={(e) => setClassLevel(Number(e.target.value))}>
+            {classes.map((c) => <option key={c} value={c}>Class {c}</option>)}
+          </select>
+        </Field>
+        <Field name="Subject">
+          <select style={input} value={subject} onChange={(e) => setSubject(e.target.value as Subject)}>
+            <option value="math">Mathematics</option>
+            <option value="physics">Physics</option>
+          </select>
+        </Field>
+        <Field name="Length">
+          <select style={input} value={seconds} onChange={(e) => setSeconds(Number(e.target.value))}>
+            {[45, 60, 90, 120, 180, 240].map((s) => <option key={s} value={s}>{s < 60 ? `${s} s` : `${s / 60} min`}</option>)}
+          </select>
+        </Field>
+        <Field name="Voice">
+          <select style={input} value={voice ? "on" : "off"} onChange={(e) => setVoice(e.target.value === "on")}>
+            <option value="on">Narrated</option>
+            <option value="off">Captions only</option>
+          </select>
+        </Field>
+      </div>
+      {error && <div style={{ color: C.bad, fontSize: 14 }}>{error}</div>}
+      <div>
+        <Button kind="primary" disabled={busy || request.trim().length < 3} onClick={submit}>
+          {busy ? "Starting..." : "Plan my video"}
+        </Button>
+        <span style={{ color: C.soft, fontSize: 13, marginLeft: 12 }}>You review the plan before anything is built.</span>
+      </div>
+    </div>
+  );
+}
+
+function Field({ name, children }: { name: string; children: ReactNode }) {
+  return <label style={{ display: "grid", gap: 6 }}><span style={label}>{name}</span>{children}</label>;
+}
+
+// ---- list -----------------------------------------------------------------------------
+
+interface Summary { runId: string; createdAt: string; stage: string | null; status: string; request: string; title: string | null }
+
+export function StudioRunsList() {
+  const [runs, setRuns] = useState<Summary[] | null>(null);
+  useEffect(() => {
+    fetch("/api/studio").then((r) => r.json()).then((d) => setRuns(d.runs ?? [])).catch(() => setRuns([]));
+  }, []);
+  if (!runs) return <div style={{ color: C.soft }}>Loading...</div>;
+  if (runs.length === 0) return <div style={{ color: C.soft }}>No videos yet.</div>;
+  return (
+    <div style={{ display: "grid", gap: 10 }}>
+      {runs.map((r) => (
+        <a key={r.runId} href={`/studio/${r.runId}`} className="glass"
+          style={{ ...card, padding: 18, textDecoration: "none", color: "inherit", display: "flex", justifyContent: "space-between", gap: 16 }}>
+          <div>
+            <div style={{ fontWeight: 700 }}>{r.title ?? r.request.slice(0, 90)}</div>
+            <div style={{ color: C.soft, fontSize: 12, marginTop: 4 }}>{new Date(r.createdAt).toLocaleString()}</div>
+          </div>
+          <StageBadge stage={r.stage} />
+        </a>
+      ))}
+    </div>
+  );
+}
+
+function StageBadge({ stage }: { stage: string | null }) {
+  const color = stage === "COMPLETED" ? C.ok : stage === "FAILED" ? C.bad : stage === "NEEDS_INPUT" || stage === "AWAITING_APPROVAL" ? C.warn
+    : stage === "DISCARDED" || stage === "CANCELLED" ? C.soft : C.run;
+  return (
+    <span style={{ alignSelf: "center", fontSize: 12, fontWeight: 700, color, border: `1px solid ${color}55`, borderRadius: 999, padding: "4px 10px", whiteSpace: "nowrap" }}>
+      {STAGE_LABEL[stage ?? ""] ?? stage ?? "-"}
+    </span>
+  );
+}
+
+// ---- run view -------------------------------------------------------------------------
+
+interface SceneCard {
+  id: string; title: string; goal: string; route: string; narration: string; visual: string; caption?: string;
+}
+
+interface View {
+  runId: string;
+  stage: string | null;
+  status: string;
+  input: { request: string; seconds: number; curriculum: Curriculum; voice: boolean };
+  brief: { title?: string } | null;
+  questions: { round: number; questions: Array<{ id: string; question: string; options: string[] }> } | null;
+  plan: { version: number; plan: { title: string; summary: string; scenes: SceneCard[]; qaFinal: boolean }; estimateUsd: number; source: string; warnings: string[] } | null;
+  scenes: Array<{
+    sceneId: string; version: number; route: string; title: string; narration: string; status: string; seconds: number | null;
+    clipSeconds: number | null; hasThumb: boolean; qa: { verdict?: string; findings?: string[] } | null; note: string | null;
+    history: Array<{ at: string; version: number; step: string; kind: string; summary: string }>;
+    steps: Array<{ id: string; route: string; status: string; attempts: number; error: string | null }>; versions: number;
+  }>;
+  steps: Array<{ id: string; route: string; status: string; sceneId: string | null; error: string | null }>;
+  events: Array<{ seq: string; at: string; kind: string; nodeId: string | null; data: Record<string, unknown> }>;
+  usage: { usd: number; inr?: number };
+  budgetUsd: number;
+  hasVideo: boolean;
+  review: { score: number; findings: string[] } | null;
+}
+
+export function StudioRunView({ runId }: { runId: string }) {
+  const [view, setView] = useState<View | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/studio/${runId}`, { cache: "no-store" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      setView(data.run);
+      setError(null);
+    } catch (e) {
+      setError(String(e instanceof Error ? e.message : e));
+    }
+  }, [runId]);
+
+  useEffect(() => {
+    void load();
+  }, [load, tick]);
+
+  const waiting = view && ["UNDERSTANDING", "PLANNING", "BUILDING", "DELIVERING"].includes(view.stage ?? "");
+  useEffect(() => {
+    if (!waiting) return;
+    const t = setInterval(() => setTick((x) => x + 1), 2500);
+    return () => clearInterval(t);
+  }, [waiting]);
+
+  const act = useCallback(async (action: string, body: unknown = {}) => {
+    await post(`/api/studio/${runId}/${action}`, body);
+    await load();
+  }, [runId, load]);
+
+  if (error && !view) return <div style={{ color: C.bad }}>{error}</div>;
+  if (!view) return <div style={{ color: C.soft }}>Loading...</div>;
+
+  const title = view.plan?.plan.title ?? view.brief?.title ?? view.input.request;
+  return (
+    <div style={{ display: "grid", gap: 24 }}>
+      <header className="glass" style={card}>
+        <div style={{ display: "flex", justifyContent: "space-between", gap: 16, alignItems: "flex-start" }}>
+          <div>
+            <div style={{ ...label, marginBottom: 8 }}>
+              {view.input.curriculum.board} Class {view.input.curriculum.classLevel} · {view.input.curriculum.subject === "math" ? "Mathematics" : "Physics"} · about {view.input.seconds} s
+            </div>
+            <div className="brand" style={{ fontSize: "1.8rem", fontWeight: 800 }}>{title}</div>
+          </div>
+          <StageBadge stage={view.stage} />
+        </div>
+        <div style={{ color: C.soft, fontSize: 13, marginTop: 12 }}>
+          AI cost so far ${view.usage.usd.toFixed(2)} (cap ${view.budgetUsd.toFixed(2)})
+          {waiting && <span> · updating...</span>}
+        </div>
+        {error && <div style={{ color: C.bad, fontSize: 13, marginTop: 8 }}>{error}</div>}
+      </header>
+
+      {(view.stage === "UNDERSTANDING" || view.stage === "PLANNING") && (
+        <div className="glass" style={{ ...card, color: C.soft }}>
+          {view.stage === "UNDERSTANDING" ? "Reading your request..." : "Planning the scenes (about a minute)..."}
+        </div>
+      )}
+      {view.stage === "NEEDS_INPUT" && view.questions && <Questions view={view} act={act} />}
+      {view.stage === "AWAITING_APPROVAL" && view.plan && <PlanReview key={view.plan.version} view={view} act={act} />}
+      {view.hasVideo && <FinalVideo view={view} />}
+      {view.scenes.length > 0 && <SceneGrid view={view} />}
+      {view.stage === "COMPLETED" && <Refine act={act} />}
+      {(view.stage === "BUILDING" || view.stage === "DELIVERING") && (
+        <div><Button kind="danger" onClick={() => { if (confirm("Stop building this video?")) void act("cancel"); }}>Cancel</Button></div>
+      )}
+      {view.stage === "FAILED" && <Failure view={view} />}
+      <Activity view={view} />
+    </div>
+  );
+}
+
+function Questions({ view, act }: { view: View; act: (a: string, b?: unknown) => Promise<void> }) {
+  const qs = view.questions!.questions;
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  return (
+    <section className="glass" style={{ ...card, display: "grid", gap: 18 }}>
+      <div className="brand" style={{ fontWeight: 800, fontSize: "1.2rem" }}>Before planning, one thing to check</div>
+      {qs.map((q) => (
+        <div key={q.id} style={{ display: "grid", gap: 8 }}>
+          <div style={{ fontWeight: 600 }}>{q.question}</div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {q.options.map((o) => (
+              <button key={o} type="button" onClick={() => setAnswers((a) => ({ ...a, [q.id]: o }))}
+                style={{ ...input, width: "auto", cursor: "pointer", borderColor: answers[q.id] === o ? C.run : C.border }}>{o}</button>
+            ))}
+          </div>
+          <input style={input} placeholder="Or type your answer" value={answers[q.id] ?? ""}
+            onChange={(e) => setAnswers((a) => ({ ...a, [q.id]: e.target.value }))} />
+        </div>
+      ))}
+      <div style={{ display: "flex", gap: 10 }}>
+        <Button kind="primary" disabled={busy} onClick={async () => { setBusy(true); await act("answer", { answers }).finally(() => setBusy(false)); }}>
+          Continue
+        </Button>
+        <Button kind="danger" onClick={() => void act("discard")}>Discard</Button>
+      </div>
+    </section>
+  );
+}
+
+function PlanReview({ view, act }: { view: View; act: (a: string, b?: unknown) => Promise<void> }) {
+  const plan = view.plan!;
+  const [title, setTitle] = useState(plan.plan.title);
+  const [scenes, setScenes] = useState<SceneCard[]>(plan.plan.scenes);
+  const [dirty, setDirty] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [warnings, setWarnings] = useState<string[]>(plan.warnings);
+  const [err, setErr] = useState<string | null>(null);
+  const wpm = 150;
+  const totalSeconds = scenes.reduce((t, s) => t + (words(s.narration) / wpm) * 60 + 1.2, 0);
+
+  const update = (i: number, patch: Partial<SceneCard>) => {
+    setScenes((xs) => xs.map((s, j) => (j === i ? { ...s, ...patch } : s)));
+    setDirty(true);
+  };
+  const move = (i: number, d: number) => {
+    setScenes((xs) => {
+      const j = i + d;
+      if (j < 0 || j >= xs.length) return xs;
+      const copy = [...xs];
+      [copy[i], copy[j]] = [copy[j]!, copy[i]!];
+      return copy;
+    });
+    setDirty(true);
+  };
+  const run = async (name: string, fn: () => Promise<void>) => {
+    setBusy(name);
+    setErr(null);
+    try {
+      await fn();
+    } catch (e) {
+      setErr(String(e instanceof Error ? e.message : e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const save = async () => {
+    const r = (await post(`/api/studio/${view.runId}/plan`, { title, scenes })) as { warnings: string[] };
+    setWarnings(r.warnings);
+    setDirty(false);
+  };
+
+  return (
+    <section style={{ display: "grid", gap: 16 }}>
+      <div className="glass" style={{ ...card, display: "grid", gap: 12 }}>
+        <div className="brand" style={{ fontWeight: 800, fontSize: "1.2rem" }}>The plan · {scenes.length} scenes · about {Math.round(totalSeconds)} s</div>
+        <div style={{ color: C.soft, fontSize: 14 }}>{plan.plan.summary}</div>
+        <Field name="Video title"><input style={input} value={title} onChange={(e) => { setTitle(e.target.value); setDirty(true); }} /></Field>
+        <div style={{ color: C.soft, fontSize: 13 }}>Estimated AI cost to build: about ${plan.estimateUsd.toFixed(2)}</div>
+        {warnings.length > 0 && (
+          <div style={{ color: C.warn, fontSize: 13 }}>
+            {warnings.map((w) => <div key={w}>⚠ {w}</div>)}
+          </div>
+        )}
+      </div>
+      {scenes.map((s, i) => (
+        <div key={`${s.id}-${i}`} className="glass" style={{ ...card, display: "grid", gap: 10 }}>
+          <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            <span style={{ ...label, minWidth: 64 }}>Scene {i + 1}</span>
+            <input style={{ ...input, fontWeight: 700 }} value={s.title} onChange={(e) => update(i, { title: e.target.value })} />
+            <select style={{ ...input, width: 230 }} value={s.route} onChange={(e) => update(i, { route: e.target.value })}>
+              {ROUTES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+            <Button onClick={() => move(i, -1)} disabled={i === 0}>↑</Button>
+            <Button onClick={() => move(i, 1)} disabled={i === scenes.length - 1}>↓</Button>
+            <Button kind="danger" disabled={scenes.length <= 2} onClick={() => { setScenes((xs) => xs.filter((_, j) => j !== i)); setDirty(true); }}>✕</Button>
+          </div>
+          <Field name="Goal"><input style={input} value={s.goal} onChange={(e) => update(i, { goal: e.target.value })} /></Field>
+          <Field name={`Narration · ${words(s.narration)} words · about ${Math.round((words(s.narration) / wpm) * 60 + 1.2)} s`}>
+            <textarea style={{ ...input, minHeight: 70 }} value={s.narration} onChange={(e) => update(i, { narration: e.target.value })} />
+          </Field>
+          <Field name="On screen"><textarea style={{ ...input, minHeight: 54 }} value={s.visual} onChange={(e) => update(i, { visual: e.target.value })} /></Field>
+        </div>
+      ))}
+      <div className="glass" style={{ ...card, display: "grid", gap: 12 }}>
+        {err && <div style={{ color: C.bad, fontSize: 13 }}>{err}</div>}
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          <Button kind="primary" disabled={!!busy} onClick={() => run("approve", async () => { if (dirty) await save(); await act("approve"); })}>
+            {busy === "approve" ? "Starting..." : dirty ? "Save and build" : "Approve and build"}
+          </Button>
+          <Button disabled={!!busy || !dirty} onClick={() => run("save", save)}>{busy === "save" ? "Saving..." : "Save edits"}</Button>
+          <Button kind="danger" disabled={!!busy} onClick={() => run("discard", () => act("discard"))}>Discard</Button>
+        </div>
+        <Field name="Or ask for a different plan">
+          <textarea style={{ ...input, minHeight: 54 }} value={feedback} onChange={(e) => setFeedback(e.target.value)}
+            placeholder="e.g. Use a cricket example and add a scene on common mistakes" />
+        </Field>
+        <div>
+          <Button disabled={!!busy || feedback.trim().length < 3} onClick={() => run("regenerate", () => act("regenerate", { text: feedback }))}>
+            {busy === "regenerate" ? "Asking..." : "Regenerate plan"}
+          </Button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+const STEP_COLOR: Record<string, string> = {
+  succeeded: C.ok, running: C.run, ready: "#6366f1", pending: "#333", failed: C.bad, skipped: "#555", superseded: "#2a2a2a", cancelled: "#2a2a2a", idle: "#333",
+};
+
+function SceneGrid({ view }: { view: View }) {
+  return (
+    <section style={{ display: "grid", gap: 12 }}>
+      <div className="brand" style={{ fontWeight: 800, fontSize: "1.2rem" }}>Scenes</div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 14 }}>
+        {view.scenes.map((s, i) => {
+          const statusColor = s.status === "ready" ? C.ok : s.status === "degraded" ? C.warn : s.status === "failed" ? C.bad : C.run;
+          return (
+            <div key={s.sceneId} className="glass" style={{ borderRadius: 16, overflow: "hidden" }}>
+              <div style={{ aspectRatio: "16 / 9", background: "#050505", display: "grid", placeItems: "center" }}>
+                {s.hasThumb
+                  ? <img src={`/api/studio/${view.runId}/thumb/${s.sceneId}?v=${s.version}`} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                  : <span style={{ color: "#444", fontSize: 13 }}>{s.status === "planned" ? "waiting" : "building..."}</span>}
+              </div>
+              <div style={{ padding: 14, display: "grid", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>{i + 1}. {s.title}</div>
+                  <span style={{ fontSize: 11, color: statusColor, fontWeight: 700 }}>{s.status}</span>
+                </div>
+                <div style={{ fontSize: 12, color: C.soft }}>
+                  {s.route.replace("scene.", "")}{s.versions > 1 ? ` · v${s.version}` : ""}{s.clipSeconds ? ` · ${s.clipSeconds.toFixed(1)} s` : ""}
+                  {s.qa?.verdict ? ` · check: ${s.qa.verdict}` : ""}
+                </div>
+                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                  {s.steps.filter((x) => x.status !== "superseded").map((x) => (
+                    <span key={x.id} title={`${x.id}: ${x.status}${x.error ? `\n${x.error}` : ""}`}
+                      style={{ fontSize: 10, padding: "2px 6px", borderRadius: 6, background: `${STEP_COLOR[x.status] ?? "#333"}33`,
+                        color: STEP_COLOR[x.status] ?? "#888", border: `1px solid ${STEP_COLOR[x.status] ?? "#333"}66` }}>
+                      {x.route}
+                    </span>
+                  ))}
+                </div>
+                {s.note && <div style={{ fontSize: 12, color: C.warn }}>{s.note}</div>}
+                {s.history.length > 0 && (
+                  <details style={{ fontSize: 12, color: C.soft }}>
+                    <summary style={{ cursor: "pointer" }}>History</summary>
+                    {s.history.map((h, k) => <div key={k} style={{ marginTop: 4 }}>v{h.version} · {h.kind}: {h.summary.slice(0, 200)}</div>)}
+                  </details>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function FinalVideo({ view }: { view: View }) {
+  const stamp = view.events.filter((e) => e.kind === "assembled").at(-1)?.seq ?? "0";
+  return (
+    <section className="glass" style={{ ...card, display: "grid", gap: 12 }}>
+      <div className="brand" style={{ fontWeight: 800, fontSize: "1.2rem" }}>Your video</div>
+      <video key={stamp} controls style={{ width: "100%", borderRadius: 12, background: "#000" }} src={`/api/runs/${view.runId}/video?v=${stamp}`} />
+      <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+        <a href={`/api/runs/${view.runId}/video?v=${stamp}`} download={`${view.plan?.plan.title ?? "video"}.mp4`} style={{ color: "#fff", fontSize: 14 }}>Download MP4</a>
+        {view.review && <span style={{ color: C.soft, fontSize: 13 }}>Final review {view.review.score}/5{view.review.findings.length ? `: ${view.review.findings.slice(0, 2).join("; ")}` : ""}</span>}
+      </div>
+    </section>
+  );
+}
+
+function Refine({ act }: { act: (a: string, b?: unknown) => Promise<void> }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <section className="glass" style={{ ...card, display: "grid", gap: 10 }}>
+      <div className="brand" style={{ fontWeight: 800, fontSize: "1.2rem" }}>Change something</div>
+      <div style={{ color: C.soft, fontSize: 13 }}>Only the scenes your change touches are rebuilt.</div>
+      <textarea style={{ ...input, minHeight: 64 }} value={text} onChange={(e) => setText(e.target.value)}
+        placeholder="e.g. Scene 3 is too fast; and add a final scene with a practice question" />
+      {err && <div style={{ color: C.bad, fontSize: 13 }}>{err}</div>}
+      <div>
+        <Button kind="primary" disabled={busy || text.trim().length < 3} onClick={async () => {
+          setBusy(true);
+          setErr(null);
+          try {
+            await act("refine", { text });
+            setText("");
+          } catch (e) {
+            setErr(String(e instanceof Error ? e.message : e));
+          } finally {
+            setBusy(false);
+          }
+        }}>{busy ? "Sending..." : "Apply change"}</Button>
+      </div>
+    </section>
+  );
+}
+
+function Failure({ view }: { view: View }) {
+  const failed = view.steps.filter((s) => s.status === "failed" && s.error);
+  return (
+    <section className="glass" style={{ ...card, color: C.bad, fontSize: 13, display: "grid", gap: 6 }}>
+      <div style={{ fontWeight: 700 }}>The run stopped.</div>
+      {failed.map((s) => <div key={s.id}>{s.id}: {s.error}</div>)}
+    </section>
+  );
+}
+
+const EVENT_TEXT: Record<string, (e: View["events"][number]) => string> = {
+  questions_asked: () => "Asked a question",
+  plan_ready: (e) => `Plan ready: ${e.data.scenes} scenes, about ${e.data.seconds} s`,
+  supervisor_decision: (e) => `Recovery for ${e.data.scene}: ${(e.data.actions as Array<{ type: string }>).map((a) => a.type.replace("_", " ")).join(", ")}. ${e.data.reason ?? ""}`,
+  scene_dropped: (e) => `Scene ${e.data.scene} left out`,
+  assembled: (e) => `Video assembled: ${Number(e.data.seconds).toFixed(0)} s`,
+  delivered: () => "Delivered",
+  refine_planned: (e) => `Change planned: ${e.data.summary}`,
+  refine_noop: (e) => `No change made: ${e.data.summary}`,
+  stage_changed: (e) => `Stage: ${STAGE_LABEL[String(e.data.stage)] ?? e.data.stage}`,
+};
+
+function Activity({ view }: { view: View }) {
+  const items = view.events.filter((e) => EVENT_TEXT[e.kind]).slice(-25).reverse();
+  if (items.length === 0) return null;
+  return (
+    <details className="glass" style={{ ...card, fontSize: 13 }}>
+      <summary style={{ cursor: "pointer", fontWeight: 700 }}>Activity</summary>
+      <div style={{ display: "grid", gap: 6, marginTop: 12, color: C.soft }}>
+        {items.map((e) => (
+          <div key={e.seq}><span style={{ color: "#555" }}>{new Date(e.at).toLocaleTimeString()}</span> {EVENT_TEXT[e.kind]!(e)}</div>
+        ))}
+      </div>
+    </details>
+  );
+}

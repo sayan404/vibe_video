@@ -15,9 +15,17 @@ import { chainEdges, NODE_DEFS, PHASE_IDS, RUN_ALL_CHAIN, type ExportPhaseId, ty
  *   running -> ready  on a retryable error (after a backoff) or when the lease expires
  */
 
-export type NodeStatus = "idle" | "pending" | "ready" | "running" | "succeeded" | "failed";
+export type NodeStatus =
+  | "idle" | "pending" | "ready" | "running" | "succeeded" | "failed" | "superseded" | "skipped" | "cancelled";
 export type RunStatus = "idle" | "active" | "failed";
-export type Actor = "api" | "executor" | "watchdog" | "system";
+export type Actor = "api" | "executor" | "watchdog" | "system" | "supervisor" | "user" | "compiler";
+export type RunKind = "legacy" | "planned";
+
+/** User-facing state of a planned run (the engine's RunStatus says whether work is scheduled). */
+export type RunStage =
+  | "UNDERSTANDING" | "NEEDS_INPUT" | "PLANNING" | "AWAITING_APPROVAL" | "BUILDING" | "DELIVERING"
+  | "COMPLETED" | "FAILED" | "DISCARDED" | "CANCELLED";
+export const TERMINAL_STAGES: RunStage[] = ["COMPLETED", "FAILED", "DISCARDED", "CANCELLED"];
 
 export interface RunRow {
   run_id: string;
@@ -28,6 +36,11 @@ export interface RunRow {
   priority: number;
   activated_at: Date | null;
   last_progress_at: Date;
+  kind: RunKind;
+  stage: RunStage | null;
+  brief: unknown;
+  plan_version: number | null;
+  supervisor_calls: number;
 }
 
 export interface NodeRow {
@@ -48,6 +61,39 @@ export interface NodeRow {
   finished_at: Date | null;
   last_error: string | null;
   last_error_class: string | null;
+  scene_id: string | null;
+  optional: boolean;
+  created_at: Date;
+}
+
+/**
+ * A change to a planned run's graph, applied in one transaction (usually together
+ * with the completion of the step that produced it).
+ * - supersede: steps replaced by a newer version; their edges are removed.
+ * - skip: optional steps dropped; they count as done for the steps after them.
+ * - addNodes / addEdges / removeEdges: new steps and dependencies.
+ * New steps start pending and become ready once everything they depend on is done.
+ */
+export interface NewNode {
+  nodeId: string;
+  route: string;
+  queue: QueueName;
+  maxAttempts?: number;
+  sceneId?: string | null;
+  input?: Record<string, unknown>;
+  optional?: boolean;
+}
+
+export interface GraphPatch {
+  addNodes?: NewNode[];
+  addEdges?: Array<[string, string]>;
+  removeEdges?: Array<[string, string]>;
+  supersede?: string[];
+  skip?: string[];
+  /** Set the run's user-facing stage. */
+  stage?: RunStage;
+  /** Extra history events (kind, data). */
+  events?: Array<{ kind: string; nodeId?: string | null; data?: Record<string, unknown> }>;
 }
 
 /** Identifies one claimed attempt of a step. Stale attempts can't change anything. */
@@ -300,8 +346,11 @@ async function lockRun(c: pg.PoolClient, runId: string): Promise<void> {
   await c.query("SELECT 1 FROM runs WHERE run_id = $1 FOR UPDATE", [runId]);
 }
 
-/** Marks the step succeeded and queues the steps that were waiting only for it. */
-export async function completeNode(token: NodeToken): Promise<boolean> {
+/**
+ * Marks the step succeeded and queues the steps that were waiting only for it. A
+ * planned run's step may also return a graph patch, applied in the same transaction.
+ */
+export async function completeNode(token: NodeToken, patch?: GraphPatch | null): Promise<boolean> {
   return await withTx(async (c) => {
     await lockRun(c, token.runId);
     const done = await c.query(
@@ -312,6 +361,13 @@ export async function completeNode(token: NodeToken): Promise<boolean> {
     );
     if (done.rowCount === 0) return false;
     await appendEvent(c, token.runId, "node_succeeded", "executor", token.nodeId, { attempt: token.attempt });
+
+    if ((await runKind(c, token.runId)) === "planned") {
+      if (patch) await applyGraphPatch(c, token.runId, patch, "executor");
+      await promoteReady(c, token.runId, "executor");
+      await recomputeRunStatus(c, token.runId, "executor");
+      return true;
+    }
 
     await c.query(
       `UPDATE nodes n SET pending_deps = n.pending_deps - 1
@@ -369,10 +425,212 @@ export async function failNode(
     await appendEvent(c, token.runId, "node_failed", "executor", token.nodeId, {
       attempt: token.attempt, class: error.cls, retryable: false, message: message.slice(0, 500),
     });
+    if (await escalateSceneFailure(c, token.runId, token.nodeId, message, error.cls)) {
+      await promoteReady(c, token.runId, "executor");
+      await recomputeRunStatus(c, token.runId, "executor");
+      return true;
+    }
     await unscheduleDescendants(c, token.runId, token.nodeId, "executor");
     await recomputeRunStatus(c, token.runId, "executor");
     return true;
   });
+}
+
+// ---- planned runs: graph patches ---------------------------------------------------
+
+async function runKind(c: Db, runId: string): Promise<RunKind> {
+  const { rows } = await c.query<{ kind: RunKind }>("SELECT kind FROM runs WHERE run_id = $1", [runId]);
+  return rows[0]?.kind ?? "legacy";
+}
+
+/**
+ * A scene step that failed for good does not fail the run: it hands the scene to the
+ * supervisor. The steps after it stay pending; the supervisor's patch replaces them.
+ * Returns false for steps that are not part of a scene (those fail the run).
+ */
+async function escalateSceneFailure(
+  c: pg.PoolClient, runId: string, failedNode: string, message: string, cls: ErrorClass | string
+): Promise<boolean> {
+  if ((await runKind(c, runId)) !== "planned") return false;
+  const { rows } = await c.query<{ scene_id: string | null; route: string }>(
+    "SELECT scene_id, route FROM nodes WHERE run_id = $1 AND node_id = $2",
+    [runId, failedNode]
+  );
+  const sceneId = rows[0]?.scene_id;
+  if (!sceneId || rows[0]?.route === "supervise") return false;
+  const count = await c.query<{ n: number }>(
+    "SELECT count(*)::int AS n FROM nodes WHERE run_id = $1 AND scene_id = $2 AND route = 'supervise'",
+    [runId, sceneId]
+  );
+  const nodeId = `supervise.${sceneId}.${(count.rows[0]?.n ?? 0) + 1}`;
+  await applyGraphPatch(c, runId, {
+    addNodes: [{
+      nodeId, route: "supervise", queue: "llm", maxAttempts: 5, sceneId,
+      input: { sceneId, trigger: "node_failed", failedNode, errorClass: cls, error: message.slice(0, 4000) },
+    }],
+  }, "executor");
+  await promoteReady(c, runId, "executor");
+  return true;
+}
+
+/**
+ * Applies a patch inside an open transaction. Superseded / skipped / cancelled steps
+ * lose their edges; new steps are inserted pending (promoteReady makes them ready).
+ */
+export async function applyGraphPatch(c: pg.PoolClient, runId: string, patch: GraphPatch, actor: Actor): Promise<void> {
+  const stage = await c.query<{ stage: RunStage | null }>("SELECT stage FROM runs WHERE run_id = $1", [runId]);
+  if (stage.rows[0]?.stage && ["CANCELLED", "DISCARDED"].includes(stage.rows[0].stage)) {
+    await appendEvent(c, runId, "patch_ignored", actor, null, { reason: `run is ${stage.rows[0].stage}` });
+    return;
+  }
+  if (patch.supersede?.length) {
+    const { rows } = await c.query<{ node_id: string }>(
+      `UPDATE nodes SET status = 'superseded', finished_at = now(), lease_owner = NULL, lease_until = NULL
+       WHERE run_id = $1 AND node_id = ANY($2::text[]) AND status IN ('idle', 'pending', 'ready', 'failed')
+       RETURNING node_id`,
+      [runId, patch.supersede]
+    );
+    const gone = rows.map((r) => r.node_id);
+    if (gone.length) {
+      await c.query("DELETE FROM edges WHERE run_id = $1 AND (from_node = ANY($2::text[]) OR to_node = ANY($2::text[]))", [
+        runId, gone,
+      ]);
+      for (const id of gone) await appendEvent(c, runId, "node_superseded", actor, id);
+    }
+  }
+  if (patch.skip?.length) {
+    const { rows } = await c.query<{ node_id: string }>(
+      `UPDATE nodes SET status = 'skipped', finished_at = now()
+       WHERE run_id = $1 AND node_id = ANY($2::text[]) AND optional AND status IN ('idle', 'pending', 'ready')
+       RETURNING node_id`,
+      [runId, patch.skip]
+    );
+    for (const r of rows) await appendEvent(c, runId, "node_skipped", actor, r.node_id);
+  }
+  for (const [from, to] of patch.removeEdges ?? []) {
+    await c.query("DELETE FROM edges WHERE run_id = $1 AND from_node = $2 AND to_node = $3", [runId, from, to]);
+  }
+  if (patch.addNodes?.length) {
+    const rows = patch.addNodes.map((n) => ({
+      node_id: n.nodeId, route: n.route, queue: n.queue, max_attempts: n.maxAttempts ?? 3,
+      scene_id: n.sceneId ?? null, input: n.input ?? {}, optional: n.optional ?? false,
+    }));
+    const inserted = await c.query<{ node_id: string }>(
+      `INSERT INTO nodes (run_id, node_id, route, queue, max_attempts, scene_id, input, optional, status, generation)
+       SELECT $1, x.node_id, x.route, x.queue, x.max_attempts, x.scene_id, x.input, x.optional, 'pending', 1
+       FROM jsonb_to_recordset($2::jsonb) AS x(node_id text, route text, queue text, max_attempts int,
+                                               scene_id text, input jsonb, optional boolean)
+       ON CONFLICT (run_id, node_id) DO NOTHING
+       RETURNING node_id`,
+      [runId, JSON.stringify(rows)]
+    );
+    for (const r of inserted.rows) await appendEvent(c, runId, "node_created", actor, r.node_id);
+  }
+  if (patch.addEdges?.length) {
+    await c.query(
+      `INSERT INTO edges (run_id, from_node, to_node)
+       SELECT $1, x.f, x.t FROM jsonb_to_recordset($2::jsonb) AS x(f text, t text)
+       ON CONFLICT DO NOTHING`,
+      [runId, JSON.stringify(patch.addEdges.map(([f, t]) => ({ f, t })))]
+    );
+  }
+  if (patch.stage) {
+    await c.query("UPDATE runs SET stage = $2 WHERE run_id = $1", [runId, patch.stage]);
+    await appendEvent(c, runId, "stage_changed", actor, null, { stage: patch.stage });
+  }
+  for (const e of patch.events ?? []) await appendEvent(c, runId, e.kind, actor, e.nodeId ?? null, e.data ?? {});
+}
+
+/**
+ * Planned runs: a pending step is ready when every step it depends on succeeded or
+ * was skipped (dependencies are recounted, so patches can rewire them freely).
+ */
+async function promoteReady(c: pg.PoolClient, runId: string, actor: Actor): Promise<void> {
+  await c.query(
+    `UPDATE nodes n SET pending_deps = (
+       SELECT count(*) FROM edges e JOIN nodes f ON f.run_id = e.run_id AND f.node_id = e.from_node
+       WHERE e.run_id = n.run_id AND e.to_node = n.node_id AND f.status NOT IN ('succeeded', 'skipped')
+     )::int
+     WHERE n.run_id = $1 AND n.status = 'pending'`,
+    [runId]
+  );
+  const ready = await c.query<{ node_id: string }>(
+    `UPDATE nodes SET status = 'ready', available_at = now()
+     WHERE run_id = $1 AND status = 'pending' AND pending_deps = 0 RETURNING node_id`,
+    [runId]
+  );
+  for (const r of ready.rows) await appendEvent(c, runId, "node_ready", actor, r.node_id);
+}
+
+/** Creates a planned run with its first steps scheduled. */
+export async function insertPlannedRun(runId: string, input: unknown, patch: GraphPatch, actor: Actor = "api"): Promise<void> {
+  await withTx(async (c) => {
+    await c.query(
+      `INSERT INTO runs (run_id, input, kind, stage, status, activated_at)
+       VALUES ($1, $2, 'planned', $3, 'active', now())`,
+      [runId, JSON.stringify(input), patch.stage ?? "UNDERSTANDING"]
+    );
+    await appendEvent(c, runId, "run_created", actor, null, { kind: "planned" });
+    await applyGraphPatch(c, runId, patch, actor);
+    await promoteReady(c, runId, actor);
+    await recomputeRunStatus(c, runId, actor);
+  });
+}
+
+/**
+ * Applies a patch to a planned run from outside a step (approve, answers, refine...).
+ * `check` runs inside the transaction with the run locked and may throw to refuse.
+ */
+export async function scheduleGraph(
+  runId: string,
+  build: (ctx: { c: pg.PoolClient; run: RunRow; nodes: NodeRow[] }) => Promise<GraphPatch | null>,
+  actor: Actor = "api"
+): Promise<GraphPatch | null> {
+  return await withTx(async (c) => {
+    const runs = await c.query<RunRow>("SELECT * FROM runs WHERE run_id = $1 FOR UPDATE", [runId]);
+    const run = runs.rows[0];
+    if (!run) throw new RunNotFoundError(runId);
+    const nodes = await c.query<NodeRow>("SELECT * FROM nodes WHERE run_id = $1", [runId]);
+    const patch = await build({ c, run, nodes: nodes.rows });
+    if (!patch) return null;
+    await applyGraphPatch(c, runId, patch, actor);
+    await promoteReady(c, runId, actor);
+    await c.query("UPDATE runs SET activated_at = now(), last_progress_at = now() WHERE run_id = $1", [runId]);
+    await recomputeRunStatus(c, runId, actor);
+    return patch;
+  });
+}
+
+/** Stops a planned run: every step not yet running is cancelled; running ones finish but change nothing. */
+export async function cancelPlannedRun(runId: string, stage: "CANCELLED" | "DISCARDED", actor: Actor = "user"): Promise<void> {
+  await withTx(async (c) => {
+    await lockRun(c, runId);
+    await c.query(
+      `UPDATE nodes SET status = 'cancelled', finished_at = now()
+       WHERE run_id = $1 AND status IN ('idle', 'pending', 'ready')`,
+      [runId]
+    );
+    await c.query("UPDATE runs SET stage = $2 WHERE run_id = $1", [runId, stage]);
+    await appendEvent(c, runId, "stage_changed", actor, null, { stage });
+    await recomputeRunStatus(c, runId, actor);
+  });
+}
+
+export async function setRunStage(runId: string, stage: RunStage, actor: Actor = "executor", data: Record<string, unknown> = {}): Promise<void> {
+  await withTx(async (c) => {
+    await c.query("UPDATE runs SET stage = $2 WHERE run_id = $1", [runId, stage]);
+    await appendEvent(c, runId, "stage_changed", actor, null, { stage, ...data });
+  });
+}
+
+export async function listGraphEvents(runId: string, afterSeq = 0, limit = 500): Promise<Array<{
+  seq: string; at: Date; kind: string; node_id: string | null; actor: string; data: Record<string, unknown>;
+}>> {
+  const { rows } = await getPool().query(
+    "SELECT seq, at, kind, node_id, actor, data FROM graph_events WHERE run_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+    [runId, afterSeq, limit]
+  );
+  return rows;
 }
 
 /** Steps waiting (directly or not) on a failed step can't run: put them back to idle. */
@@ -399,7 +657,9 @@ async function recomputeRunStatus(c: pg.PoolClient, runId: string, actor: Actor)
     `UPDATE runs r SET last_progress_at = now(), status = CASE
        WHEN EXISTS (SELECT 1 FROM nodes WHERE run_id = r.run_id AND status IN ('pending', 'ready', 'running')) THEN 'active'
        WHEN EXISTS (SELECT 1 FROM nodes WHERE run_id = r.run_id AND status = 'failed'
-                    AND finished_at >= coalesce(r.activated_at, '-infinity'::timestamptz)) THEN 'failed'
+                    AND finished_at >= coalesce(r.activated_at, '-infinity'::timestamptz)
+                    -- planned runs: a failed scene step was handed to the supervisor
+                    AND NOT (r.kind = 'planned' AND scene_id IS NOT NULL AND route <> 'supervise')) THEN 'failed'
        ELSE 'idle' END
      WHERE run_id = $1 RETURNING status`,
     [runId]
@@ -407,6 +667,14 @@ async function recomputeRunStatus(c: pg.PoolClient, runId: string, actor: Actor)
   const status = rows[0]?.status ?? "idle";
   if (before.rows[0]?.status === "active" && status !== "active") {
     await appendEvent(c, runId, "run_finished", actor, null, { status });
+  }
+  if (status === "failed") {
+    const failed = await c.query(
+      `UPDATE runs SET stage = 'FAILED'
+       WHERE run_id = $1 AND kind = 'planned' AND (stage IS NULL OR stage <> ALL($2::text[]))`,
+      [runId, TERMINAL_STAGES]
+    );
+    if (failed.rowCount) await appendEvent(c, runId, "stage_changed", actor, null, { stage: "FAILED" });
   }
   return status;
 }
@@ -445,7 +713,9 @@ export async function sweep(opts: { nodeMaxRuntimeMs: number; stallMs: number })
       for (const n of expired.rows) {
         await appendEvent(c, n.run_id, "node_lease_expired", "watchdog", n.node_id, { attempt: n.attempts, requeued: n.status === "ready" });
         if (n.status === "failed") {
-          await unscheduleDescendants(c, n.run_id, n.node_id, "watchdog");
+          if (!(await escalateSceneFailure(c, n.run_id, n.node_id, "The worker running this step stopped responding.", "lease_expired"))) {
+            await unscheduleDescendants(c, n.run_id, n.node_id, "watchdog");
+          }
           await recomputeRunStatus(c, n.run_id, "watchdog");
         }
       }
@@ -461,7 +731,9 @@ export async function sweep(opts: { nodeMaxRuntimeMs: number; stallMs: number })
       );
       for (const n of hung.rows) {
         await appendEvent(c, n.run_id, "node_failed", "watchdog", n.node_id, { class: "hung", retryable: false });
-        await unscheduleDescendants(c, n.run_id, n.node_id, "watchdog");
+        if (!(await escalateSceneFailure(c, n.run_id, n.node_id, "The step ran longer than the maximum step time.", "hung"))) {
+          await unscheduleDescendants(c, n.run_id, n.node_id, "watchdog");
+        }
         await recomputeRunStatus(c, n.run_id, "watchdog");
       }
       result.hung = hung.rowCount ?? 0;
@@ -476,7 +748,12 @@ export async function sweep(opts: { nodeMaxRuntimeMs: number; stallMs: number })
       );
       for (const r of stalled.rows) {
         await c.query("UPDATE nodes SET status = 'idle', pending_deps = 0 WHERE run_id = $1 AND status = 'pending'", [r.run_id]);
-        await c.query("UPDATE runs SET status = 'failed', last_progress_at = now() WHERE run_id = $1", [r.run_id]);
+        await c.query(
+          `UPDATE runs SET status = 'failed', last_progress_at = now(),
+             stage = CASE WHEN kind = 'planned' THEN 'FAILED' ELSE stage END
+           WHERE run_id = $1`,
+          [r.run_id]
+        );
         await appendEvent(c, r.run_id, "run_stalled", "watchdog", null, { stallMs: opts.stallMs });
       }
       result.stalled = stalled.rowCount ?? 0;

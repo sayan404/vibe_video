@@ -118,6 +118,12 @@ the video standing still, or any still stretch longer than 6 s, sends the script
 - `FormulaBox(formula, title=None)` → `.formula`, `.box`, `.title`; `.emphasize()`.
 - `CaptionBar(text)` → one-line key point in a strip at the bottom of MAIN (above the
   subtitle area). Use it for the frame's takeaway, at most one at a time.
+- `BulletList(items, where="main")` → short points; `.items[i]`, `.reveal(i)` → FadeIn of one
+  point, `.reveals(run_time_each)` → list of them. Keep each point under about 8 words.
+- `TextBlock(text, where="main")` → a short paragraph wrapped to fit; `.lines`, `.write(run_time)`.
+- `CodeWalkthrough(code, language="python", steps=[(1, 2), (4, 4)])` → syntax-highlighted code
+  with line numbers; `.code`, `.n_lines`, `.highlight(first, last)` → moves a highlight box,
+  `.step_anims(run_time_each)` → one highlight per step. Use it for any code on screen.
 
 Components already fit themselves into a zone (`where=`); move them with `.move_to`,
 `.to_edge` or `place_in` afterwards if needed, and re-check the layout rules.
@@ -154,8 +160,9 @@ Prefer a component over drawing the same thing by hand.
   for `move_to`.
 - Colours: `BLUE, GREEN, YELLOW, RED, ORANGE, PURPLE, TEAL, GREY_B, WHITE`; or hex strings.
 - No `Tex`-only packages, no `\begin{...}` environments, no `\textbf` inside MathTex.
-- Do not use `self.camera.frame` (not available in the default Scene), 3D scenes, sound,
-  images from disk, or `Code`/`SVGMobject` files.
+- Do not use `self.camera.frame` (not available in the default Scene), sound, images from
+  disk or `SVGMobject` files. 3D only in scripts that extend `VVScene3D`; code on screen only
+  through `CodeWalkthrough`.
 - Do not call `self.clear()` or `self.remove()` for frame cleanup; `end_frame()` does it.
 
 ## 7. Teaching style

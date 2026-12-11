@@ -272,7 +272,10 @@ export const getRunState = loadRunState;
 
 export async function listRunStates(): Promise<PipelineRunState[]> {
   await ensureDatabaseReady();
-  return (await listRunsWithNodes()).map(({ run, nodes }) => toRunState(run, nodes));
+  // Planned runs (milestone 5) have their own view (services/studio/runs.ts).
+  return (await listRunsWithNodes())
+    .filter(({ run }) => (run.kind ?? "legacy") === "legacy")
+    .map(({ run, nodes }) => toRunState(run, nodes));
 }
 
 /** Records the artifact paths of a (freshly loaded and updated) state. */

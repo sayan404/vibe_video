@@ -15,6 +15,8 @@
     "worker": "tsx services/orchestrator/cli.ts worker",
     "db:migrate": "tsx services/orchestrator/cli.ts migrate",
     "eval": "tsx services/eval/run.ts",
+    "e2e:studio": "tsx services/studio/e2e.ts",
+    "trial:studio": "tsx services/studio/trial.ts",
     "test:py": "cd python/manim_renderer && python -m pytest tests -q -p no:cacheprovider --basetemp=.pytest-tmp -W ignore::DeprecationWarning",
     "test": "tsx --test services/**/*.test.ts"
   },

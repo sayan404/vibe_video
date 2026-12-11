@@ -86,6 +86,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             <div className="brand" style={{ fontWeight: 800, fontSize: "1.4rem", letterSpacing: "-0.03em" }}>Vibe Video</div>
           </a>
           <nav style={{ display: "flex", alignItems: "center", gap: 24 }}>
+            <a href="/studio" style={{ color: "#fff", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>Studio</a>
             <a href="/#features" style={{ color: "var(--text-secondary)", fontSize: 14, fontWeight: 500, textDecoration: "none" }}>Features</a>
             <a href="/#how-it-works" style={{ color: "var(--text-secondary)", fontSize: 14, fontWeight: 500, textDecoration: "none" }}>How it works</a>
             <a href="/dashboard" style={{ 

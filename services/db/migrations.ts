@@ -77,6 +77,105 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX graph_events_run_idx ON graph_events (run_id, seq);
     `,
   },
+  {
+    version: 2,
+    name: "planned runs: plans, scenes, questions, fix memory",
+    sql: `
+      -- Planned runs grow their graph at run time: steps can be superseded by a newer
+      -- version, skipped (optional steps) or cancelled with the run.
+      ALTER TABLE nodes DROP CONSTRAINT nodes_status_check;
+      ALTER TABLE nodes ADD CONSTRAINT nodes_status_check CHECK (status IN
+        ('idle', 'pending', 'ready', 'running', 'succeeded', 'failed', 'superseded', 'skipped', 'cancelled'));
+      ALTER TABLE nodes
+        ADD COLUMN scene_id   text,
+        ADD COLUMN optional   boolean NOT NULL DEFAULT false,
+        ADD COLUMN created_at timestamptz NOT NULL DEFAULT now();
+
+      ALTER TABLE runs
+        ADD COLUMN kind             text NOT NULL DEFAULT 'legacy' CHECK (kind IN ('legacy', 'planned')),
+        ADD COLUMN stage            text,
+        ADD COLUMN brief            jsonb,
+        ADD COLUMN plan_version     int,
+        ADD COLUMN supervisor_calls int NOT NULL DEFAULT 0;
+
+      -- Every plan the planner (or the user's edits) produced; one is approved.
+      CREATE TABLE plans (
+        run_id       uuid NOT NULL REFERENCES runs (run_id) ON DELETE CASCADE,
+        version      int NOT NULL,
+        plan         jsonb NOT NULL,
+        estimate_usd numeric NOT NULL DEFAULT 0,
+        source       text NOT NULL CHECK (source IN ('planner', 'user', 'refine')),
+        feedback     text,
+        status       text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'approved', 'superseded', 'discarded')),
+        created_at   timestamptz NOT NULL DEFAULT now(),
+        approved_at  timestamptz,
+        PRIMARY KEY (run_id, version)
+      );
+
+      -- One row per version of a scene. The live version of a scene is its highest
+      -- version that is not superseded / removed.
+      CREATE TABLE scenes (
+        run_id        uuid NOT NULL REFERENCES runs (run_id) ON DELETE CASCADE,
+        scene_id      text NOT NULL,
+        version       int NOT NULL,
+        position      double precision NOT NULL,
+        route         text NOT NULL,
+        spec          jsonb NOT NULL,
+        status        text NOT NULL DEFAULT 'planned'
+                      CHECK (status IN ('planned', 'building', 'ready', 'degraded', 'failed', 'superseded', 'removed')),
+        seconds       double precision,
+        audio_path    text,
+        audio_seconds double precision,
+        code_path     text,
+        clean_code_path text,
+        clip_path     text,
+        clip_seconds  double precision,
+        timeline      jsonb,
+        thumb_path    text,
+        frames        jsonb,
+        qa            jsonb,
+        history       jsonb NOT NULL DEFAULT '[]'::jsonb,
+        pending_fix   jsonb,
+        patches       int NOT NULL DEFAULT 0,
+        note          text,
+        updated_at    timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (run_id, scene_id, version)
+      );
+      CREATE INDEX scenes_run_idx ON scenes (run_id, position);
+
+      -- Clarifying questions from intake and the user's answers.
+      CREATE TABLE questions (
+        run_id      uuid NOT NULL REFERENCES runs (run_id) ON DELETE CASCADE,
+        round       int NOT NULL,
+        questions   jsonb NOT NULL,
+        answers     jsonb,
+        asked_at    timestamptz NOT NULL DEFAULT now(),
+        answered_at timestamptz,
+        PRIMARY KEY (run_id, round)
+      );
+
+      -- Repairs that worked, keyed by a normalized error signature.
+      CREATE TABLE fix_memory (
+        id            bigserial PRIMARY KEY,
+        signature     text NOT NULL UNIQUE,
+        error_class   text NOT NULL,
+        change        text NOT NULL,
+        success_count int NOT NULL DEFAULT 1,
+        created_at    timestamptz NOT NULL DEFAULT now(),
+        last_used_at  timestamptz NOT NULL DEFAULT now()
+      );
+
+      -- Fuzzy matching of signatures when the database allows pg_trgm (Neon and
+      -- stock Postgres do); without it, lookups fall back to exact / prefix matches.
+      DO $$
+      BEGIN
+        CREATE EXTENSION IF NOT EXISTS pg_trgm;
+        CREATE INDEX fix_memory_sig_trgm ON fix_memory USING gin (signature gin_trgm_ops);
+      EXCEPTION WHEN OTHERS THEN
+        RAISE NOTICE 'pg_trgm not available: fix memory uses exact matching';
+      END $$;
+    `,
+  },
 ];
 
 const MIGRATION_LOCK = 727_274_001;

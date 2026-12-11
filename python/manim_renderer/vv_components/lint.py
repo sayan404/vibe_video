@@ -85,13 +85,18 @@ def lint_script(source: str, scene_name: str = "StoryboardScene") -> dict[str, A
     # Scene class
     scene_cls = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == scene_name), None)
     uses_vv = False
+    is_template = False
     if scene_cls is None:
         err(None, f"no class named {scene_name}")
     else:
         bases = {b.id if isinstance(b, ast.Name) else getattr(b, "attr", "") for b in scene_cls.bases}
-        uses_vv = "VVScene" in bases
+        is_template = "TemplateScene" in bases
+        uses_vv = bool(bases & {"VVScene", "VVScene3D", "TemplateScene"})
         if not uses_vv:
             warn(scene_cls.lineno, f"{scene_name} should extend VVScene (got {', '.join(sorted(bases)) or 'nothing'})")
+        if is_template and not any(isinstance(s, ast.Assign) and any(getattr(t, "id", "") == "SPEC" for t in s.targets)
+                                   for s in scene_cls.body):
+            err(scene_cls.lineno, f"{scene_name} extends TemplateScene but sets no SPEC")
 
     known = _known_names(tree)
     rate_funcs = _rate_functions()
@@ -132,7 +137,9 @@ def lint_script(source: str, scene_name: str = "StoryboardScene") -> dict[str, A
                 if _is_get_method_ref(side):
                     err(node.lineno, f"'{side.attr}' is used without parentheses: write {side.attr}()")
 
-    if uses_vv:
+    if uses_vv and not is_template:
+        if not begin_ids:
+            err(None, "the scene has no self.begin_frame(...) / self.end_frame() frame")
         markers = [int(m.group(1)) for m in FRAME_MARKER.finditer(source)]
         ids = [i for i, _ in begin_ids]
         if ids != list(range(1, len(ids) + 1)):

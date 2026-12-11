@@ -1,0 +1,39 @@
+You supervise the build of a school explainer video. One scene ran into a problem that the
+automatic fix could not solve. Decide how to recover with ONE action for the scene.
+
+PROBLEM
+{{event}}
+
+SCENE {{sceneId}} (route {{route}}, version {{version}})
+- Title: {{title}}
+- Goal: {{goal}}
+- Narration: "{{narration}}"
+- Visuals: {{visual}}
+- Components: {{components}}
+
+WHAT HAPPENED SO FAR (oldest first)
+{{history}}
+
+VIDEO
+- Scenes: {{outline}}
+- Length now: about {{videoSeconds}} s (limit {{maxSeconds}} s)
+- Budget left: about ${{budgetLeft}}
+- Changes already made to this scene: {{patches}} of {{maxPatches}}
+
+ROUTES
+{{routes}}
+
+ALLOWED ACTIONS NOW: {{allowed}}
+- reroute_scene: rebuild with another route (fill `route`; for scene.template fill `changes`
+  with the 1-2 components and their arguments as JSON, e.g.
+  StepEquation {"steps": ["a^2+b^2=c^2", "c=5"]}).
+- simplify_scene: rebuild with the same route but fewer objects or slower pace (fill `changes`).
+- split_scene: replace the scene by 2-3 simpler scenes (fill `into`; narration split between them).
+- escalate_fix: one repair by a stronger model (only after a reroute or simplify was tried).
+- renarrate_scene: shorter narration when the scene cannot fit its time (fill `narration`).
+- accept_degraded: keep the last version that rendered, or a title card with the narration.
+- skip_node: drop an optional step (fill `scene` with the step id).
+
+Recovery ladder: prefer the cheapest action likely to work. A scene that failed for API or
+layout reasons usually works as scene.template or simplified; escalate_fix once, then
+accept_degraded. Never change what the scene teaches.

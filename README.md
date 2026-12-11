@@ -88,7 +88,25 @@ npm run dev:web
 ```
 Open [http://localhost:3000](http://localhost:3000).
 
-### Generating a Video
+### Studio (planned runs, recommended)
+Open **Studio** (`/studio`), describe the lesson, pick board, class, subject, length and voice.
+1. **Intake** (Haiku) turns the request into a brief; at most two questions, only if needed.
+2. **Plan** (Opus) proposes 2-12 scenes, each with narration, visuals and a route
+   (`scene.template` needs no generated code; `math`, `graph`, `diagram`, `code`, `3d`, `custom`
+   are written by Sonnet). Code checks every plan (guardrails).
+3. **You review**: edit titles, goals, narration and routes, reorder or delete scenes, ask for a
+   different plan, or approve. The estimated AI cost is shown.
+4. **Each scene is built on its own**: narration audio (its length sets the scene's length),
+   code, a dry-run check (one automatic fix, helped by fixes that worked before), the render,
+   and a visual check of two frames. A scene that still fails goes to the supervisor, which
+   reroutes, simplifies, splits, renarrates, escalates to an Opus fix once, or keeps a degraded
+   version; code validates its choice first.
+5. Scenes are joined, captions burned in, optional final review, done. **Change something**
+   afterwards and only the affected scenes are rebuilt.
+
+Older runs keep the legacy phase pipeline below.
+
+### Generating a Video (legacy pipeline)
 1.  Go to the dashboard.
 2.  Enter a topic and pick the board, class and subject (Math or Physics, classes 6-12; CBSE, ICSE/ISC, WBBSE, WBCHSE). The chapter is optional.
 3.  The pipeline runs these steps:
@@ -102,6 +120,9 @@ Open [http://localhost:3000](http://localhost:3000).
 
 ### Tests and eval
 - `npm test`: TypeScript unit tests. `npm run test:py`: component library, lint and probe tests (Python + Manim).
+- `npm run e2e:studio`: end-to-end test of planned runs on the real database and renderer with a fake AI (free; about 2 minutes). Covers a question, plan edit, approval, a fix, a supervisor reroute, assembly, final review and a refinement.
+- `npm run trial:studio -- --yes --max-usd 1.2`: one real Studio video from the command line (costs money; auto-approves the plan only if its estimate fits the cap).
+- After changing `python/manim_renderer` (components, entrypoint) run `npm run sandbox:build`: docker mode renders with the copy baked into the image.
 - `npm run eval -- --list` / `npm run eval -- --variant baseline`: the 5-prompt curriculum eval. Without `--yes` it only prints the plan and estimated cost; with `--yes` it runs real generations (costs money) and writes a report to `evals/results/`.
 
 ## Project Structure

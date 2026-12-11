@@ -16,14 +16,15 @@ LaTeX is not installed, so the same script renders with or without LaTeX.
 from .components import *  # noqa: F401,F403
 from .components import __all__ as _components_all
 from .layout import CAPTION, LEFT_ZONE, MAIN, RIGHT_ZONE, TITLE, ZONES, Zone, fit_in, place_in
-from .scene import VVScene
+from .scene import VVScene, VVScene3D
+from .template import TemplateScene, safe_function
 from .tex import Formula, Label, latex_available, plain_math_class, tex_to_plain
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     *_components_all,
-    "VVScene", "Formula", "Label", "latex_available", "tex_to_plain",
+    "VVScene", "VVScene3D", "TemplateScene", "safe_function", "Formula", "Label", "latex_available", "tex_to_plain",
     "Zone", "ZONES", "TITLE", "MAIN", "LEFT_ZONE", "RIGHT_ZONE", "CAPTION", "fit_in", "place_in",
 ]
 

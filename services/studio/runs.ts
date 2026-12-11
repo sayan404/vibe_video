@@ -1,0 +1,331 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+
+import { summarizeUsage, type UsageSummary } from "../llm/usage.js";
+import { wakeWorkers } from "../orchestrator/executor.js";
+import {
+  cancelPlannedRun, getRunWithNodes, insertPlannedRun, listGraphEvents, scheduleGraph,
+  type NodeRow, type RunStage,
+} from "../orchestrator/store.js";
+import { getPool } from "../db/pool.js";
+import { compileBuild, node, parseStepId } from "./compiler.js";
+import { PlannedRunInputSchema, runBudgetUsd, type PlannedRunInput } from "./context.js";
+import {
+  approvePlanRow, getPlan, getRunRow, insertPlan, insertSceneVersion, listPlans, listQuestions, listSceneRows,
+  saveAnswers, type SceneRow,
+} from "./db.js";
+import { validatePlan } from "./guardrails.js";
+import { ensureDir, runDirOf } from "./paths.js";
+import { SCENE_ROUTE_DEFS } from "./registry.js";
+import { PlanEditSchema, type IntakeQuestion, type Plan, type QaVerdict, type SceneSpec } from "./schemas.js";
+import { estimatePlanUsd } from "./steps/planning.js";
+
+/**
+ * API of planned runs: what the web app calls. Each action checks the run's stage
+ * inside the same transaction that changes the graph, so double clicks and races
+ * between tabs can't schedule work twice.
+ */
+
+export class StageError extends Error {
+  constructor(public readonly stage: string | null, action: string) {
+    super(`Can't ${action} while the run is ${stage ?? "in an unknown state"}.`);
+    this.name = "StageError";
+  }
+}
+
+function requireStage(stage: string | null, allowed: RunStage[], action: string): void {
+  if (!stage || !allowed.includes(stage as RunStage)) throw new StageError(stage, action);
+}
+
+async function ensureReady(): Promise<void> {
+  const { ensureDatabaseReady } = await import("../pipeline/export.js");
+  await ensureDatabaseReady();
+}
+
+export async function createPlannedRun(raw: unknown): Promise<string> {
+  const input: PlannedRunInput = PlannedRunInputSchema.parse(raw);
+  await ensureReady();
+  const runId = randomUUID();
+  await ensureDir(runDirOf(runId));
+  await insertPlannedRun(runId, input, { addNodes: [node("intake", "intake.1", null, { round: 1 })], stage: "UNDERSTANDING" });
+  wakeWorkers();
+  return runId;
+}
+
+export async function answerQuestions(runId: string, answers: Record<string, string>): Promise<void> {
+  runDirOf(runId);
+  await scheduleGraph(runId, async ({ c, run, nodes }) => {
+    requireStage(run.stage, ["NEEDS_INPUT"], "answer questions");
+    const { rows } = await c.query<{ round: number }>(
+      "SELECT round FROM questions WHERE run_id = $1 AND answers IS NULL ORDER BY round DESC LIMIT 1",
+      [runId]
+    );
+    if (!rows[0]) throw new StageError(run.stage, "answer questions (none are open)");
+    const clean = Object.fromEntries(Object.entries(answers).map(([k, v]) => [k.slice(0, 20), String(v).slice(0, 500)]));
+    await saveAnswers(runId, rows[0].round, clean, c);
+    const n = nodes.filter((x) => x.route === "intake").length + 1;
+    return { stage: "UNDERSTANDING", addNodes: [node("intake", `intake.${n}`, null, { round: n })] };
+  }, "user");
+  wakeWorkers();
+}
+
+/** Saves the user's edits of the draft plan as a new plan version. Returns rule warnings. */
+export async function savePlanEdits(runId: string, raw: unknown): Promise<{ version: number; warnings: string[] }> {
+  const edit = PlanEditSchema.parse(raw);
+  const run = await getRunRow(runId);
+  requireStage(run.stage, ["AWAITING_APPROVAL"], "edit the plan");
+  const current = await getPlan(runId, run.plan_version);
+  if (!current) throw new StageError(run.stage, "edit the plan (no plan yet)");
+  const byId = new Map(current.plan.scenes.map((s) => [s.id, s]));
+  const scenes: SceneSpec[] = edit.scenes.map((e, i) => {
+    const old = byId.get(e.id);
+    const route = e.route;
+    const keepComponents = old && old.route === route;
+    let components = keepComponents ? old!.components : [];
+    if (route === "scene.template" && components.length === 0) {
+      components = [{ type: "TextBlock", argsJson: JSON.stringify({ text: e.narration.slice(0, 220) }) }];
+    }
+    return {
+      id: `s${i + 1}`,
+      title: e.title,
+      goal: e.goal,
+      route,
+      narration: e.narration,
+      visual: e.visual,
+      components,
+      caption: e.caption ?? old?.caption ?? "",
+      startState: old?.startState ?? "",
+      endState: old?.endState ?? "",
+      qa: old?.qa ?? "full",
+    };
+  });
+  const plan: Plan = { ...current.plan, title: edit.title, scenes };
+  const input = PlannedRunInputSchema.parse(run.input);
+  const warnings = validatePlan(plan, input.seconds);
+  const version = await insertPlan(runId, plan, "user", estimatePlanUsd(plan), null);
+  return { version, warnings };
+}
+
+export async function regeneratePlan(runId: string, feedback: string): Promise<void> {
+  await scheduleGraph(runId, async ({ run, nodes }) => {
+    requireStage(run.stage, ["AWAITING_APPROVAL"], "regenerate the plan");
+    const current = await getPlan(runId, run.plan_version);
+    const n = nodes.filter((x) => x.route === "plan").length + 1;
+    return {
+      stage: "PLANNING",
+      addNodes: [node("plan", `plan.${n}`, null, {
+        feedback: feedback.trim().slice(0, 2000),
+        previous: current?.plan.scenes.map((s) => s.title).join("; ") ?? "",
+      })],
+    };
+  }, "user");
+  wakeWorkers();
+}
+
+/** Approves the latest plan: scene rows v1 and the whole build graph, in one transaction. */
+export async function approvePlan(runId: string): Promise<void> {
+  await scheduleGraph(runId, async ({ c, run }) => {
+    requireStage(run.stage, ["AWAITING_APPROVAL"], "approve the plan");
+    const plan = await getPlan(runId, run.plan_version, c);
+    if (!plan) throw new StageError(run.stage, "approve (no plan)");
+    await approvePlanRow(runId, plan.version, c);
+    for (const [i, s] of plan.plan.scenes.entries()) {
+      await insertSceneVersion({ runId, sceneId: s.id, version: 1, position: i + 1, route: s.route, spec: s }, c);
+    }
+    const refs = plan.plan.scenes.map((s) => ({
+      sceneId: s.id, version: 1, narrate: true, qa: s.qa !== "none",
+      mode: SCENE_ROUTE_DEFS[s.route].aiCode ? ("write" as const) : ("template" as const),
+    }));
+    return { ...compileBuild(refs, 0, plan.plan.qaFinal), stage: "BUILDING" };
+  }, "user");
+  wakeWorkers();
+}
+
+export async function stopRun(runId: string, how: "CANCELLED" | "DISCARDED"): Promise<void> {
+  const run = await getRunRow(runId);
+  const allowed: RunStage[] = how === "DISCARDED"
+    ? ["NEEDS_INPUT", "AWAITING_APPROVAL", "PLANNING", "UNDERSTANDING"]
+    : ["UNDERSTANDING", "NEEDS_INPUT", "PLANNING", "AWAITING_APPROVAL", "BUILDING", "DELIVERING"];
+  requireStage(run.stage, allowed, how === "DISCARDED" ? "discard" : "cancel");
+  await cancelPlannedRun(runId, how);
+}
+
+export async function refineRun(runId: string, request: string): Promise<void> {
+  const text = request.trim();
+  if (text.length < 3) throw new Error("Describe the change you want.");
+  await scheduleGraph(runId, async ({ run, nodes }) => {
+    requireStage(run.stage, ["COMPLETED"], "refine");
+    const round = nodes.filter((x) => x.route === "assemble").length;
+    return { stage: "BUILDING", addNodes: [node("refine", `refine.${round}`, null, { request: text.slice(0, 2000), round })] };
+  }, "user");
+  wakeWorkers();
+}
+
+// ---- view -----------------------------------------------------------------------------
+
+export interface SceneView {
+  sceneId: string;
+  version: number;
+  position: number;
+  route: string;
+  title: string;
+  goal: string;
+  narration: string;
+  status: SceneRow["status"];
+  seconds: number | null;
+  clipSeconds: number | null;
+  hasThumb: boolean;
+  qa: QaVerdict | null;
+  note: string | null;
+  history: SceneRow["history"];
+  /** Current version's steps: build progress for the card. */
+  steps: Array<{ id: string; route: string; status: string; attempts: number; error: string | null }>;
+  versions: number;
+}
+
+export interface PlannedRunView {
+  runId: string;
+  kind: "planned";
+  createdAt: string;
+  stage: string | null;
+  status: string;
+  input: PlannedRunInput;
+  brief: unknown;
+  questions: { round: number; questions: IntakeQuestion[] } | null;
+  plan: { version: number; plan: Plan; estimateUsd: number; source: string; status: string; warnings: string[] } | null;
+  planVersions: number;
+  scenes: SceneView[];
+  steps: Array<{ id: string; route: string; status: string; sceneId: string | null; attempts: number; error: string | null }>;
+  events: Array<{ seq: string; at: string; kind: string; nodeId: string | null; data: unknown }>;
+  usage: UsageSummary;
+  budgetUsd: number;
+  hasVideo: boolean;
+  review: unknown;
+}
+
+const ROUTE_ORDER = ["intake", "research", "plan", "narrate", "build", "check", "fix", "render", "qa", "degrade",
+  "supervise", "refine", "assemble", "qafinal", "deliver"];
+
+function chainKey(x: NodeRow): number {
+  const n = parseStepId(x.node_id).n ?? 0;
+  // check 1, fix 1, check 2, ... all sit between build and render
+  if (x.route === "check" || x.route === "fix") return ROUTE_ORDER.indexOf("check") * 1000 + n * 2 + (x.route === "fix" ? 1 : 0);
+  return ROUTE_ORDER.indexOf(x.route) * 1000;
+}
+
+/** Creation order; steps created together follow the chain's order (check 1, fix 1, check 2...). */
+function stepOrder(a: NodeRow, b: NodeRow): number {
+  return a.created_at.getTime() - b.created_at.getTime() || chainKey(a) - chainKey(b);
+}
+
+/** One scene version's steps in chain order (the supervisor step that created it first). */
+function sceneStepOrder(a: NodeRow, b: NodeRow): number {
+  const k = (x: NodeRow) => (x.route === "supervise" ? -1 : chainKey(x));
+  return k(a) - k(b);
+}
+
+function stepView(x: NodeRow) {
+  return {
+    id: x.node_id, route: x.route, status: x.status, sceneId: x.scene_id, attempts: x.attempts,
+    error: x.last_error ? x.last_error.slice(0, 400) : null,
+  };
+}
+
+export async function getPlannedRunView(runId: string): Promise<PlannedRunView> {
+  runDirOf(runId);
+  await ensureReady();
+  const { run, nodes } = await getRunWithNodes(runId);
+  if (run.kind !== "planned") throw new StageError(run.stage, "show a legacy run as planned");
+  const [rows, questions, plans, events, usage] = await Promise.all([
+    listSceneRows(runId), listQuestions(runId), listPlans(runId), listGraphEvents(runId, 0, 2000),
+    summarizeUsage(runDirOf(runId)),
+  ]);
+  const latestPlan = plans.at(-1) ?? null;
+  const planWarnings = [...events].reverse().find((e) => e.kind === "plan_ready")?.data.warnings as string[] | undefined;
+
+  const latestByScene = new Map<string, SceneRow>();
+  const versionCount = new Map<string, number>();
+  for (const r of rows) {
+    versionCount.set(r.scene_id, (versionCount.get(r.scene_id) ?? 0) + 1);
+    const cur = latestByScene.get(r.scene_id);
+    if (!cur || r.version > cur.version) latestByScene.set(r.scene_id, r);
+  }
+  const scenes = [...latestByScene.values()]
+    .filter((s) => s.status !== "removed")
+    .sort((a, b) => a.position - b.position)
+    .map((s): SceneView => ({
+      sceneId: s.scene_id, version: s.version, position: s.position, route: s.route, title: s.spec.title,
+      goal: s.spec.goal, narration: s.spec.narration, status: s.status, seconds: s.seconds, clipSeconds: s.clip_seconds,
+      hasThumb: Boolean(s.thumb_path), qa: (s.qa as QaVerdict | null) ?? null, note: s.note,
+      history: rows.filter((r) => r.scene_id === s.scene_id).flatMap((r) => r.history).slice(-12),
+      steps: nodes
+        .filter((x) => x.scene_id === s.scene_id && (parseStepId(x.node_id).version === s.version || x.route === "supervise"))
+        .sort(sceneStepOrder)
+        .map((x) => ({ id: x.node_id, route: x.route, status: x.status, attempts: x.attempts, error: x.last_error?.slice(0, 300) ?? null })),
+      versions: versionCount.get(s.scene_id) ?? 1,
+    }));
+
+  const openQuestions = run.stage === "NEEDS_INPUT" ? questions.filter((q) => !q.answers).at(-1) : undefined;
+  const reviewPath = (run.artifacts as Record<string, string | undefined>)?.critiqueJson;
+  const review = reviewPath ? await readFile(reviewPath, "utf-8").then(JSON.parse).catch(() => null) : null;
+
+  return {
+    runId,
+    kind: "planned",
+    createdAt: run.created_at.toISOString(),
+    stage: run.stage,
+    status: run.status,
+    input: run.input as PlannedRunInput,
+    brief: run.brief ?? null,
+    questions: openQuestions ? { round: openQuestions.round, questions: openQuestions.questions } : null,
+    plan: latestPlan
+      ? {
+          version: latestPlan.version, plan: latestPlan.plan, estimateUsd: Number(latestPlan.estimate_usd),
+          source: latestPlan.source, status: latestPlan.status, warnings: latestPlan.source === "planner" ? planWarnings ?? [] : [],
+        }
+      : null,
+    planVersions: plans.length,
+    scenes,
+    steps: [...nodes].sort(stepOrder).map(stepView),
+    events: events.slice(-80).map((e) => ({ seq: String(e.seq), at: new Date(e.at).toISOString(), kind: e.kind, nodeId: e.node_id, data: e.data })),
+    usage,
+    budgetUsd: runBudgetUsd(),
+    hasVideo: Boolean((run.artifacts as Record<string, unknown>)?.renderedVideoPath) &&
+      nodes.some((x) => x.route === "assemble" && x.status === "succeeded"),
+    review,
+  };
+}
+
+/** Paths the web app may stream for a planned run. */
+export async function sceneThumbPath(runId: string, sceneId: string): Promise<string | null> {
+  runDirOf(runId);
+  const { rows } = await getPool().query<{ thumb_path: string | null }>(
+    `SELECT thumb_path FROM scenes WHERE run_id = $1 AND scene_id = $2 AND thumb_path IS NOT NULL
+     ORDER BY version DESC LIMIT 1`,
+    [runId, sceneId]
+  );
+  return rows[0]?.thumb_path ?? null;
+}
+
+export interface PlannedRunSummary {
+  runId: string;
+  createdAt: string;
+  stage: string | null;
+  status: string;
+  request: string;
+  title: string | null;
+}
+
+export async function listPlannedRuns(limit = 100): Promise<PlannedRunSummary[]> {
+  await ensureReady();
+  const { rows } = await getPool().query<{
+    run_id: string; created_at: Date; stage: string | null; status: string; input: { request?: string }; brief: { title?: string } | null;
+  }>(
+    "SELECT run_id, created_at, stage, status, input, brief FROM runs WHERE kind = 'planned' ORDER BY created_at DESC LIMIT $1",
+    [limit]
+  );
+  return rows.map((r) => ({
+    runId: r.run_id, createdAt: r.created_at.toISOString(), stage: r.stage, status: r.status,
+    request: r.input?.request ?? "", title: r.brief?.title ?? null,
+  }));
+}

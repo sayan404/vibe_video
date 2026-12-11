@@ -47,6 +47,7 @@ def _parse_storyboard_metadata_from_script(script_text: str) -> Dict[str, Any]:
     # Relaxed wait regex: allow self.wait(5), self.wait(5.0), self.wait(5) # comment, etc.
     wait_re = re.compile(r"^\s*self\.wait\(\s*([0-9]+(?:\.[0-9]+)?)\s*\)")
     begin_re = re.compile(r"^\s*self\.begin_frame\(\s*\d+\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)")
+    spec_re = re.compile(r"^\s*SPEC\s*=\s*\{.*?\"seconds\":\s*([0-9]+(?:\.[0-9]+)?)")
 
     frames: List[Dict[str, Any]] = []
     current: Optional[Dict[str, Any]] = None
@@ -69,6 +70,12 @@ def _parse_storyboard_metadata_from_script(script_text: str) -> Dict[str, Any]:
         m_begin = begin_re.match(line)
         if m_begin:
             current["planned"] = float(m_begin.group(1))
+            continue
+
+        # TemplateScene scripts: the duration is the SPEC's "seconds".
+        m_spec = spec_re.match(line)
+        if m_spec and "planned" not in current:
+            current["planned"] = float(m_spec.group(1))
             continue
 
         m_wait = wait_re.match(line)

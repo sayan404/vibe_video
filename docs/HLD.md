@@ -815,7 +815,10 @@ Voice is an optional step after the video is made; free videos have none (captio
 | 8 | Auth + credits + Razorpay | Auth.js, free-video grant, ledger, plan charge / reserve / settle, tier limits, Razorpay orders (GST) + verify + webhooks + reconciliation | 4 d |
 | 9 | Deploy | Oracle VM, compose with limits, Cloudflare Tunnel, backups + WAL, alerts, admin page | 2-3 d |
 
-Total: about 7-8 weeks for one developer. Milestones 1-4 are done (milestone 4's eval is built but not yet run).
+Total: about 7-8 weeks for one developer. Milestones 1-4 are done. Milestone 5 is built (see
+[`ORCHESTRATION.md`](ORCHESTRATION.md), "As built"): no separate preview render (the visual check
+uses frames of the final render), questions only at intake, no credit reservation yet (estimates
+only), `scene.code` and `scene.3d` for everyone, and `qa.final` optional.
 
 ## 11. Still open
 

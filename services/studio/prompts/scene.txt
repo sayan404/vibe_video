@@ -1,0 +1,21 @@
+Write the Manim script for ONE scene of the video described above.
+
+SCENE {{sceneId}} ({{position}}), route {{route}}
+- Class: `class {{className}}({{baseClass}}):`
+- Frame: `# Frame 1: {{title}}` then `self.begin_frame(1, {{seconds}})` ... `self.end_frame()`
+- Title (Header in the TITLE zone): {{title}}
+- Goal: {{goal}}
+- Narration (spoken while the scene plays, {{seconds}} s in total):
+  "{{narration}}"
+- What the viewer sees: {{visual}}
+- Suggested components: {{components}}
+- Caption bar (key point, optional): {{caption}}
+- Start state: {{startState}}
+- End state: {{endState}}
+- Previous scene ends with: {{prevEnd}}
+- Next scene starts with: {{nextStart}}
+{{extra}}
+
+Make the visuals follow the narration sentence by sentence, keep motion going for the
+whole {{seconds}} s (see "Timing"), keep everything inside the layout zones, and follow
+the route notes for {{route}}. Output only the Python script.

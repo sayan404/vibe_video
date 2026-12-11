@@ -1,0 +1,15 @@
+import { NextResponse } from "next/server";
+import { getPlannedRunView } from "../../../../../../services/studio/runs";
+import { errorResponse } from "../../_lib/errors";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function GET(_req: Request, { params }: { params: Promise<{ runId: string }> }) {
+  try {
+    const { runId } = await params;
+    return NextResponse.json({ run: await getPlannedRunView(runId) });
+  } catch (error) {
+    return errorResponse(error, "Get planned run");
+  }
+}

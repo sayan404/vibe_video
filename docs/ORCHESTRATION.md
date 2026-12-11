@@ -1,6 +1,6 @@
 # Vibe Video: AI Orchestration, Technical Design
 
-Status: **design only**. Companion to [`HLD.md`](HLD.md), section 3.
+Status: **built in milestone 5** (see "As built" below). Companion to [`HLD.md`](HLD.md), section 3.
 This document explains *how* the AI-routed orchestration works internally:
 
 - **Routing:** how the path through the work is chosen.
@@ -446,7 +446,43 @@ A user request such as *"slow down scene 2 and add a graph after it"*:
 
 ---
 
-## 7. Where each concern lives (module map, to be built)
+## 7. Where each concern lives (as built, milestone 5)
+
+| Module | Responsibility |
+|---|---|
+| `services/studio/schemas.ts` | Brief, scene spec, plan, QA verdict, supervisor patch, refine edits (structured outputs) |
+| `services/studio/registry.ts` | Steps (queue, retries, cost profile) and scene routes (base class, knowledge section, catalog text) |
+| `services/studio/compiler.ts` | Scene chains, build rounds, fix-and-recheck patches, step ids |
+| `services/studio/guardrails.ts` | Plan and supervisor-patch validation, limits, safe default patch |
+| `services/studio/steps/*.ts` | Handlers: `planning` (intake, research, plan), `scene` (narrate, build, check, fix, render, qa, degrade), `supervise`, `deliver` (assemble, qafinal, deliver), `refine` |
+| `services/studio/db.ts` | `plans`, `scenes` (one row per version), `questions`, `fix_memory` |
+| `services/studio/runs.ts` | API: create, answer, edit / regenerate / approve plan, cancel, discard, refine, view |
+| `services/studio/templateScript.ts` | `TemplateScene` scripts (SPEC as a Python literal), title-card fallback |
+| `services/knowledge/scene-*.md` | One-scene contract and route notes, joined with the shared guide sections |
+| `services/orchestrator/store.ts` | Graph patches, dependency recount, scene-failure escalation |
+| `python/.../vv_components/template.py` | `TemplateScene`, safe formula parsing; `VVScene3D` in `scene.py` |
+
+### As built: differences from the design above
+
+- No separate 480p preview render: `render` renders the final quality once and `qa` checks two
+  frames of it (middle and end). Major findings go to the supervisor.
+- Node ids: `narrate.s3.v1`, `build.s3.v1`, `check.s3.v1.1`, `fix.s3.v1.1`, `render.s3.v1`,
+  `qa.s3.v1`, `supervise.s3.1`, `degrade.s3.v2`, `assemble.r0`, `qafinal.r0`, `deliver.r0`.
+  A node's `route` is its handler; the scene route (`scene.math`, ...) lives on the scene row.
+- A scene step that fails for good does not fail the run: the store creates a `supervise` step
+  for the scene, and the run's failure status ignores escalated scene steps.
+- Check: the first error adds a `fix` and a new `check` in front of the render; a second failure
+  goes to the supervisor. Quality problems (layout, still time, overrun) get one fix; if that fix
+  breaks the script, the last clean script is rendered.
+- Supervisor: one action per scene, validated (allowed per trigger, at most 3 changes per scene,
+  10 calls per run, budget, length, 60 active steps, expert fix only after a cheaper action). An
+  invalid answer is sent back once, then `accept_degraded` is used. If even the title-card
+  fallback fails, the scene is left out and reported.
+- Each scene clip carries its own narration (padded with silence), so assembly is a plain
+  concat; captions are timed per scene from the real audio length.
+- A worker running the fake AI only runs test runs (`fakeAi`), and real workers refuse them.
+
+### Original module plan
 
 | Module | Responsibility |
 |---|---|

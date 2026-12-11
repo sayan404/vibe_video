@@ -1,0 +1,20 @@
+The script below for scene {{sceneId}} ("{{title}}", route {{route}}) did not pass the
+automatic checks. Fix it.
+
+SCENE
+- Class: `class {{className}}({{baseClass}}):`, one frame: `self.begin_frame(1, {{seconds}})`
+- Goal: {{goal}}
+- Narration: "{{narration}}"
+- What the viewer sees: {{visual}}
+
+PROBLEMS FOUND
+{{problems}}
+{{memory}}
+SCRIPT (line numbers added for reference; do not include them in your answer)
+{{code}}
+
+Rules:
+- Fix the causes of every problem listed, and nothing that already works.
+- Keep the class name, the single frame and its duration literal ({{seconds}}).
+- If an API call is wrong, replace it with one from the guide; do not invent methods.
+- Output the complete corrected script only (Python source, no fences, no commentary).

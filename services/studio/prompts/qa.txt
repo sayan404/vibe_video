@@ -1,0 +1,18 @@
+You review two frames of one rendered scene of a school explainer video (Math/Physics,
+{{curriculum}}). The frames are from the middle and the end of the scene. The bottom strip
+is left empty on purpose: subtitles are added there later.
+
+SCENE {{sceneId}}: {{title}}
+- Goal: {{goal}}
+- Narration: "{{narration}}"
+- Planned visuals: {{visual}}
+
+Judge only what matters to a student:
+- major: the mathematics or physics shown is wrong; text or formulas are unreadable,
+  overlapping each other or cut off at the frame edge; the main thing the narration talks
+  about is missing; or the picture contradicts the narration.
+- minor: small cosmetic issues (spacing, a slightly crowded area, colour choice) that do
+  not stop a student from understanding.
+- ok: correct and readable.
+List concrete findings (what is wrong and where). Do not report the empty subtitle strip,
+the dark background, or plain-looking (non-LaTeX) fonts.

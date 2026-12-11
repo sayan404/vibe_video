@@ -27,7 +27,16 @@ export type ClaudeTask =
   | "repair"
   | "critique"
   | "iteration"
-  | "refinement";
+  | "refinement"
+  // Planned runs (milestone 5)
+  | "intake"
+  | "plan"
+  | "scene"
+  | "fix"
+  | "fix_expert"
+  | "qa"
+  | "supervisor"
+  | "planedit";
 
 /**
  * Model per task. Only the "main brain" uses the expensive model; everything else
@@ -52,7 +61,36 @@ export const TASK_DEFAULTS: Record<ClaudeTask, { model: string; effort: Effort }
   research: { model: "claude-sonnet-5-5", effort: "medium" },
   storyboard: { model: "claude-sonnet-5-5", effort: "medium" },
   snippet: { model: "claude-haiku-5-5", effort: "high" },
+  // Planned runs: Opus plans the video and makes the last-resort fix; Sonnet writes
+  // and fixes each scene, checks frames and supervises; Haiku reads the request.
+  // VV_CLAUDE_MODEL_SCENE=claude-opus-5-5 switches scene code to Opus.
+  intake: { model: "claude-haiku-5-5", effort: "medium" },
+  plan: { model: "claude-opus-5-5", effort: "high" },
+  scene: { model: "claude-sonnet-5-5", effort: "high" },
+  fix: { model: "claude-sonnet-5-5", effort: "high" },
+  fix_expert: { model: "claude-opus-5-5", effort: "high" },
+  qa: { model: "claude-sonnet-5-5", effort: "medium" },
+  supervisor: { model: "claude-sonnet-5-5", effort: "medium" },
+  planedit: { model: "claude-sonnet-5-5", effort: "medium" },
 };
+
+/**
+ * Test hook: when set, every request is answered by this function instead of the
+ * API (no cost, nothing metered). Used by the no-AI end-to-end test of planned runs.
+ */
+export type FakeLlm = (req: ClaudeRequest & { schema?: z.ZodType }) => Promise<unknown>;
+
+export function setFakeLlm(fake: FakeLlm | null): void {
+  (globalThis as { __vvFakeLlm?: FakeLlm | null }).__vvFakeLlm = fake;
+}
+
+export function fakeLlmActive(): boolean {
+  return fakeLlm() !== null;
+}
+
+function fakeLlm(): FakeLlm | null {
+  return (globalThis as { __vvFakeLlm?: FakeLlm | null }).__vvFakeLlm ?? null;
+}
 
 export type ImageMediaType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 
@@ -241,6 +279,8 @@ async function meterUsage(label: string, message: Anthropic.Beta.BetaMessage): P
 /** Free-form text (e.g. Python source). Throws on refusal, truncation or empty output. */
 export async function generateText(req: ClaudeRequest): Promise<string> {
   const label = req.label ?? req.task;
+  const fake = fakeLlm();
+  if (fake) return String(await fake(req));
   const stream = client().beta.messages.stream(baseParams(req));
   const message = await stream.finalMessage();
   await meterUsage(label, message);
@@ -260,6 +300,8 @@ export async function generateJson<S extends z.ZodType>(
   req: ClaudeRequest & { schema: S }
 ): Promise<z.infer<S>> {
   const label = req.label ?? req.task;
+  const fake = fakeLlm();
+  if (fake) return req.schema.parse(await fake(req));
   const params = baseParams(req);
   const stream = client().beta.messages.stream({
     ...params,

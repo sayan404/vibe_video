@@ -26,6 +26,7 @@ __all__ = [
     "Header", "TitleCard", "StepEquation", "NumberLineDiagram", "FractionBar",
     "LabeledTriangle", "FunctionGraph", "ForceArrow", "FreeBodyDiagram",
     "LensRayDiagram", "RefractionDiagram", "FormulaBox", "CaptionBar",
+    "BulletList", "TextBlock", "CodeWalkthrough",
 ]
 
 
@@ -298,12 +299,18 @@ class FunctionGraph(VGroup):
         axes = self.axes
         x_min, x_max = axes.x_range[0], axes.x_range[1]
 
+        y_min, y_max = axes.y_range[0], axes.y_range[1]
+
         def line():
             x = tracker.get_value()
             m = self.slope_at(x)
             dx = min(1.5, 1.5 / max(1.0, abs(m)))
             xa, xb = max(x_min, x - dx), min(x_max, x + dx)
             y0 = self.func(x)
+            # Clip to the plot box so a steep or low tangent never leaves the axes.
+            if abs(m) > 1e-9:
+                lo, hi = sorted((x + (y_min - y0) / m, x + (y_max - y0) / m))
+                xa, xb = max(xa, lo), min(xb, hi)
             return Line(axes.c2p(xa, y0 + m * (xa - x)), axes.c2p(xb, y0 + m * (xb - x)),
                         color=color, stroke_width=4)
 
@@ -584,6 +591,101 @@ class CaptionBar(VGroup):
                                       fill_color="#111111", fill_opacity=0.85)
         self.add(self.strip, self.text)
         self.move_to(_p(0, MAIN.bottom + self.height / 2 + 0.05))
+
+
+
+# ---- 11. Bullet list -------------------------------------------------------------------------
+
+class BulletList(VGroup):
+    """Short points revealed one at a time (keep each under ~8 words)."""
+
+    def __init__(self, items: Sequence[str], where="main", font_size: float = 34, color=WHITE,
+                 bullet_color=YELLOW, **kwargs):
+        super().__init__(**kwargs)
+        self.items = VGroup()
+        for text in items:
+            dot = Dot(radius=0.07, color=bullet_color)
+            t = Text(str(text), font_size=font_size, color=color)
+            self.items.add(VGroup(dot, t).arrange(RIGHT, buff=0.3))
+        self.items.arrange(DOWN, aligned_edge=LEFT, buff=0.4)
+        self.add(self.items)
+        fit_in(self, where, buff=0.3)
+
+    def reveal(self, i: int, run_time: float = 0.8) -> Animation:
+        return FadeIn(self.items[i], shift=RIGHT * 0.3, run_time=run_time)
+
+    def reveals(self, run_time_each: float = 0.8) -> list[Animation]:
+        return [self.reveal(i, run_time_each) for i in range(len(self.items))]
+
+
+# ---- 12. Text block --------------------------------------------------------------------------
+
+class TextBlock(VGroup):
+    """A short paragraph, wrapped to fit the zone (for definitions or a key statement)."""
+
+    def __init__(self, text: str, where="main", font_size: float = 34, color=WHITE,
+                 max_chars_per_line: int = 42, **kwargs):
+        super().__init__(**kwargs)
+        words, lines, cur = str(text).split(), [], ""
+        for w in words:
+            if cur and len(cur) + 1 + len(w) > max_chars_per_line:
+                lines.append(cur)
+                cur = w
+            else:
+                cur = f"{cur} {w}".strip()
+        if cur:
+            lines.append(cur)
+        self.lines = VGroup(*[Text(line, font_size=font_size, color=color) for line in lines or [""]])
+        self.lines.arrange(DOWN, aligned_edge=LEFT, buff=0.22)
+        self.add(self.lines)
+        fit_in(self, where, buff=0.3)
+
+    def write(self, run_time: float = 2.0) -> Animation:
+        return Write(self.lines, run_time=run_time)
+
+
+# ---- 13. Code walkthrough --------------------------------------------------------------------
+
+class CodeWalkthrough(VGroup):
+    """Syntax-highlighted code with a highlight box that steps through line ranges.
+
+    steps: list of (first_line, last_line) pairs, 1-based and inclusive, e.g. [(1, 2), (4, 4)].
+    """
+
+    def __init__(self, code: str, language: str = "python", steps: Sequence[Sequence[int]] = (),
+                 where="main", font_size: float = 22, highlight_color=YELLOW, **kwargs):
+        super().__init__(**kwargs)
+        from manim import Code
+        self.code = Code(code_string=str(code).strip("\n"), language=language, formatter_style="monokai",
+                         background="rectangle", add_line_numbers=True,
+                         paragraph_config={"font": "DejaVu Sans Mono", "font_size": font_size})
+        self.add(self.code)
+        fit_in(self, where, buff=0.2)
+        self.steps = [tuple(int(v) for v in s[:2]) for s in steps if len(s) >= 2]
+        self.box: SurroundingRectangle | None = None
+
+    @property
+    def n_lines(self) -> int:
+        return len(self.code.code_lines)
+
+    def _lines(self, first: int, last: int) -> VGroup:
+        first = max(1, min(first, self.n_lines))
+        last = max(first, min(last, self.n_lines))
+        return VGroup(*self.code.code_lines[first - 1:last])
+
+    def highlight(self, first: int, last: int | None = None, run_time: float = 0.6) -> Animation:
+        """Move (or create) the highlight box around lines first..last."""
+        target = SurroundingRectangle(self._lines(first, last or first), color=YELLOW, buff=0.06,
+                                      stroke_width=3, corner_radius=0.05)
+        if self.box is None:
+            self.box = target
+            self.add(self.box)
+            return Create(self.box, run_time=run_time)
+        from manim import Transform
+        return Transform(self.box, target, run_time=run_time)
+
+    def step_anims(self, run_time_each: float = 0.6) -> list[Animation]:
+        return [self.highlight(a, b, run_time_each) for a, b in self.steps]
 
 
 _ = (TAU, CAPTION, zone, VMobject)

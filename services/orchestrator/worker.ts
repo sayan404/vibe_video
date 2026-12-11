@@ -8,8 +8,10 @@ export async function startPipelineWorker(overrides: Partial<WorkerOptions> = {}
   const g = globalThis as { __vvPipelineWorker?: Promise<PipelineWorker> };
   g.__vvPipelineWorker ??= (async () => {
     const { ensureDatabaseReady, PIPELINE_HANDLERS } = await import("../pipeline/export.js");
+    const { STUDIO_HANDLERS } = await import("../studio/handlers.js");
     await ensureDatabaseReady();
-    const worker = new PipelineWorker({ handlers: PIPELINE_HANDLERS, ...overrides });
+    // Legacy runs (fixed phase chain) and planned runs (milestone 5) share the queue.
+    const worker = new PipelineWorker({ handlers: { ...PIPELINE_HANDLERS, ...STUDIO_HANDLERS }, ...overrides });
     worker.start();
     return worker;
   })().catch((e) => {

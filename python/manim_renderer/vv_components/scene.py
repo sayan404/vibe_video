@@ -23,12 +23,12 @@ from typing import Any, Iterable
 
 from manim import (
     DecimalNumber, FadeOut, Integer, MarkupText, MathTex, Mobject, Paragraph, Scene,
-    SingleStringMathTex, Tex, Text, config,
+    SingleStringMathTex, Tex, Text, ThreeDScene, config,
 )
 
 from .layout import CAPTION
 
-__all__ = ["VVScene", "TIMELINE_ENV"]
+__all__ = ["VVScene", "VVScene3D", "TIMELINE_ENV"]
 
 TIMELINE_ENV = "VV_TIMELINE_PATH"
 END_FADE_SECONDS = 0.5
@@ -87,8 +87,8 @@ def _text_leaves(mobs: Iterable[Mobject]) -> list[Mobject]:
     return out
 
 
-class VVScene(Scene):
-    """Scene with narration-driven frame timing, a layout probe and a timeline report."""
+class _VVFrames:
+    """Narration-driven frame timing, a layout probe and a timeline report (mixed into a Scene)."""
 
     def setup(self) -> None:
         super().setup()
@@ -222,7 +222,7 @@ class VVScene(Scene):
         if os.environ.get("VV_LAYOUT_CHECK", "1") == "0":
             return
         half_w, half_h = config.frame_width / 2, config.frame_height / 2
-        visible = [m for m in self.mobjects if _family_has_points(m) and _visible(m)]
+        visible = [m for m in self._layout_mobjects() if _family_has_points(m) and _visible(m)]
         for m in visible:
             left, right, bottom, top = _bbox(m)
             if left < -half_w - _OFFSCREEN_TOL or right > half_w + _OFFSCREEN_TOL \
@@ -250,6 +250,9 @@ class VVScene(Scene):
                     self._issue("overlap", f"{_describe(a)} overlaps {_describe(b)}",
                                 key=("ov", _describe(a), _describe(b)))
 
+    def _layout_mobjects(self) -> list[Mobject]:
+        return list(self.mobjects)
+
     # ---- report ---------------------------------------------------------------
 
     def vv_report(self) -> dict[str, Any]:
@@ -273,3 +276,22 @@ class VVScene(Scene):
         if path:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(self.vv_report(), f, indent=2)
+
+
+class VVScene(_VVFrames, Scene):
+    """Scene with narration-driven frame timing, a layout probe and a timeline report."""
+
+
+class VVScene3D(_VVFrames, ThreeDScene):
+    """VVScene for 3D content (camera orientation, surfaces, 3D axes).
+
+    Text that must stay readable is added with self.add_fixed_in_frame_mobjects(...),
+    so it does not rotate with the camera. The layout probe checks only those
+    fixed-in-frame objects: 3D objects are projected by the camera, so their world
+    coordinates do not tell whether they are on screen.
+    """
+
+    def _layout_mobjects(self) -> list[Mobject]:
+        fixed = getattr(self.renderer.camera, "fixed_in_frame_mobjects", set())
+        return [m for m in self.mobjects if m in fixed]
+

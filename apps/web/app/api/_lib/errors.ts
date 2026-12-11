@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 import { RunBusyError, RunNotFoundError } from "../../../../../services/pipeline/export";
 import { DatabaseNotConfiguredError } from "../../../../../services/db/pool";
+import { StageError } from "../../../../../services/studio/runs";
 
 /** Maps pipeline errors to HTTP responses. Folders starting with "_" are not routes. */
 export function errorResponse(error: unknown, context: string): NextResponse {
@@ -10,6 +11,9 @@ export function errorResponse(error: unknown, context: string): NextResponse {
   }
   if (error instanceof RunBusyError) {
     return NextResponse.json({ error: error.message }, { status: 409 });
+  }
+  if (error instanceof StageError) {
+    return NextResponse.json({ error: error.message, stage: error.stage }, { status: 409 });
   }
   if (error instanceof DatabaseNotConfiguredError) {
     return NextResponse.json({ error: error.message }, { status: 503 });
