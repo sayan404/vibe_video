@@ -11,6 +11,7 @@ import { stripLineNumbers } from "../iteration/repair.js";
 import { documentedComponents, manimKnowledge } from "../knowledge/index.js";
 import { buildCaptionCues, burnCaptionsArgs, splitIntoCues, toSrt, wrapCue } from "./captions.js";
 import { assessProbe } from "./quality.js";
+import { estimateRunUsd, estimateStepUsd } from "./stepCost.js";
 import type { ProbeReport } from "./render.js";
 import {
   applyNarrationTiming,
@@ -198,5 +199,42 @@ describe("knowledge pack", () => {
   it("is stable text with no per-run placeholders", () => {
     assert.ok(!manimKnowledge().includes("{{"));
     assert.ok(manimKnowledge().length > 8000);
+  });
+});
+
+describe("step cost estimates", () => {
+  function withEnv<T>(env: Record<string, string>, fn: () => T): T {
+    const old = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, env);
+    try {
+      return fn();
+    } finally {
+      for (const [k, v] of Object.entries(old)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
+
+  it("prices codegen as the costliest step, near the measured $0.59", () => {
+    const codegen = estimateStepUsd("phase3_manim_codegen");
+    assert.ok(codegen > 0.5 && codegen < 0.75, `codegen ${codegen}`);
+    for (const s of ["phase1_research", "phase2_storyboard", "phase4_manim_render", "phase9_audio"] as const) {
+      assert.ok(estimateStepUsd(s) < codegen, s);
+    }
+    assert.equal(estimateStepUsd("phase7_export"), 0);
+  });
+
+  it("keeps a whole video near the measured $0.74-0.82 and follows model settings", () => {
+    const base = estimateRunUsd();
+    assert.ok(base > 0.7 && base < 1.1, `run ${base}`);
+    const sonnet = withEnv({ VV_CLAUDE_MODEL_CODEGEN: "claude-sonnet-5-5" }, () => estimateRunUsd());
+    assert.ok(sonnet < base);
+    assert.equal(withEnv({ VV_SNIPPETS: "off" }, () => estimateStepUsd("phase3_5_complex_anim")), 0);
+  });
+
+  it("would have stopped the eval's second video before codegen, not after", () => {
+    // Measured: $0.118 spent before codegen, run cap $0.68.
+    assert.ok(0.118 + estimateStepUsd("phase3_manim_codegen") > 0.68);
   });
 });

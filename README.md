@@ -77,7 +77,7 @@ Optional settings in `apps/web/.env`:
 
 - The pipeline runs in a **worker** that starts inside the web server, so `npm run dev:web` is all you need. Clicking Generate only schedules work; you can close the tab, and the run continues.
 - If the server crashes or restarts mid-run, the step it was on is retried by the next worker within about a minute, and finished steps are never redone.
-- Network errors and rate limits are retried with backoff; a run stops when its AI spend reaches `VV_RUN_MAX_USD`.
+- Network errors and rate limits are retried with backoff; a run stops before any step whose estimated cost would take its AI spend past `VV_RUN_MAX_USD`.
 - To run the worker as its own process: `VV_WORKER_IN_WEB=0` for the web app, plus `npm run worker`.
 
 ## Running the App

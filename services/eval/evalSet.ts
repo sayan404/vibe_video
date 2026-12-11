@@ -84,14 +84,13 @@ export const VARIANTS: Record<string, { description: string; env: Record<string,
   },
 };
 
-/** Rough cost per case from the first measured video ($0.63 with Opus codegen and snippets). */
-export const ESTIMATED_USD_PER_CASE = 0.8;
-
 /** The whole eval never spends more than this (owner's limit: $1-2). --max-usd can only lower it. */
 export const EVAL_MAX_USD = 2;
-/** Kept back per case: a run is checked before each step, so it can overshoot by one step (codegen is the largest). */
-export const STEP_RESERVE_USD = 0.5;
-/** A case is started only if at least this much budget is left for it. */
-export const MIN_CASE_USD = 0.3;
+/**
+ * Kept back from each case's budget. A step starts only if its estimated cost fits
+ * (services/pipeline/stepCost.ts), so a run overshoots only by how far a step's real
+ * cost exceeds its estimate (for example a second codegen attempt).
+ */
+export const ESTIMATE_MARGIN_USD = 0.15;
 /** Cases run when --cases is not given: one Math, one Physics. */
 export const DEFAULT_CASES = ["cbse6-fractions", "cbse9-newton2"];

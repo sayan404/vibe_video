@@ -6,14 +6,13 @@ import { parseArgs } from "node:util";
 
 import {
   DEFAULT_CASES,
-  ESTIMATED_USD_PER_CASE,
+  ESTIMATE_MARGIN_USD,
   EVAL_MAX_USD,
   EVAL_SET,
-  MIN_CASE_USD,
-  STEP_RESERVE_USD,
   VARIANTS,
   type EvalCase
 } from "./evalSet.js";
+import { estimateRunUsd } from "../pipeline/stepCost.js";
 
 /**
  * npm run eval -- [--variant baseline|sonnet-codegen|no-snippets|sonnet-no-snippets]
@@ -24,10 +23,10 @@ import {
  * only prints the plan and the estimated cost.
  *
  * Spending cap: the whole eval spends at most --max-usd (default and ceiling $2).
- * Each case gets the budget that is left minus a reserve for one step (a run is
- * checked against its budget before every step, so it can overshoot by at most one
- * step); when too little is left, the remaining cases are skipped. Without --cases
- * only two cases run (one Math, one Physics).
+ * Each case gets the budget that is left minus a small margin, and a case starts only
+ * if that covers the estimated cost of a whole video (so no money goes on a video that
+ * cannot finish); otherwise it is skipped. Inside a run, a step starts only if its
+ * estimated cost fits. Without --cases only two cases run (one Math, one Physics).
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -71,15 +70,16 @@ if (!Number.isFinite(requestedCap) || requestedCap <= 0) {
 const capUsd = Math.min(requestedCap, EVAL_MAX_USD);
 if (requestedCap > EVAL_MAX_USD) console.warn(`[Eval] Spending cap lowered to the $${EVAL_MAX_USD} ceiling.`);
 
-const estimate = cases.length * ESTIMATED_USD_PER_CASE;
+// Variant settings (models, snippets) change the cost estimate, so apply them first.
+Object.assign(process.env, variant.env);
+const perCase = estimateRunUsd();
+const estimate = cases.length * perCase;
 console.log(`Eval: ${cases.length} case(s) [${cases.map((c) => c.id).join(", ")}], variant "${values.variant}" (${variant.description}).`);
-console.log(`Estimated AI cost: about $${estimate.toFixed(2)}. Hard cap for the whole eval: $${capUsd.toFixed(2)}; cases that no longer fit are skipped.`);
+console.log(`Estimated AI cost: about $${perCase.toFixed(2)} per video, $${estimate.toFixed(2)} in all. Hard cap for the whole eval: $${capUsd.toFixed(2)}; cases that no longer fit are skipped.`);
 if (!values.yes) {
   console.log("Nothing was run. Add --yes to run it.");
   process.exit(0);
 }
-
-Object.assign(process.env, variant.env);
 
 interface CaseResult {
   id: string;
@@ -230,13 +230,13 @@ const worker = await startPipelineWorker();
 const results: CaseResult[] = [];
 let spent = 0;
 for (const c of cases) {
-  const runCap = capUsd - spent - STEP_RESERVE_USD;
-  if (runCap < MIN_CASE_USD) {
-    results.push(skipped(c, `spending cap: $${(capUsd - spent).toFixed(2)} of $${capUsd.toFixed(2)} left`));
+  const runCap = capUsd - spent - ESTIMATE_MARGIN_USD;
+  if (runCap < perCase) {
+    results.push(skipped(c, `spending cap: $${(capUsd - spent).toFixed(2)} of $${capUsd.toFixed(2)} left, a video needs about $${perCase.toFixed(2)}`));
     console.log(`[Eval] ${c.id}: skipped (cap reached, $${spent.toFixed(3)} spent)`);
     continue;
   }
-  // The pipeline stops a run before any step once its spend reaches VV_RUN_MAX_USD.
+  // A step starts only if the run's spend plus the step's estimate fits VV_RUN_MAX_USD.
   process.env.VV_RUN_MAX_USD = runCap.toFixed(3);
   const r = await runCase(c);
   results.push(r);

@@ -41,6 +41,7 @@ import { migrate } from "../db/migrations.js";
 import { BudgetExceededError, RunNotFoundError, StepFailedError } from "../orchestrator/errors.js";
 import { wakeWorkers, type NodeHandler } from "../orchestrator/executor.js";
 import { isExportPhaseId, NODE_DEFS, PHASE_IDS, type ExportPhaseId } from "../orchestrator/graph.js";
+import { estimateStepUsd } from "./stepCost.js";
 import {
   activate,
   getRunWithNodes,
@@ -956,18 +957,24 @@ function runBudgetUsd(): number {
   return Number.isFinite(n) && n > 0 ? n : 10;
 }
 
-/** Guardrail: a run never spends more than VV_RUN_MAX_USD on AI calls. */
-async function enforceRunBudget(runId: string): Promise<void> {
+/**
+ * Guardrail: a run never spends more than VV_RUN_MAX_USD on AI calls. A step starts only
+ * if the spend so far plus the step's expected cost fits, so a run is not stopped right
+ * after paying for codegen with no video to show for it.
+ */
+async function enforceRunBudget(runId: string, phase: ExportPhaseId): Promise<void> {
   const spent = (await summarizeUsage(runDir(runId))).usd;
   const cap = runBudgetUsd();
   if (spent >= cap) throw new BudgetExceededError(spent, cap);
+  const estimateUsd = estimateStepUsd(phase);
+  if (spent + estimateUsd > cap) throw new BudgetExceededError(spent, cap, { step: phase, estimateUsd });
 }
 
 async function executePhaseNode(node: ClaimedNode): Promise<void> {
   const { runId } = node;
   const phase = node.nodeId;
   if (!isExportPhaseId(phase)) throw new Error(`Unsupported phase: ${phase}`);
-  await enforceRunBudget(runId);
+  await enforceRunBudget(runId, phase);
   await withUsageScope({ runDir: runDir(runId), phase }, async () => {
     if (phase === "phase1_research") await phase1(runId);
     else if (phase === "phase2_storyboard") await phase2(runId);

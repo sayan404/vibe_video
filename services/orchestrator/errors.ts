@@ -23,8 +23,12 @@ export class StepFailedError extends Error {
 }
 
 export class BudgetExceededError extends Error {
-  constructor(spentUsd: number, capUsd: number) {
-    super(`Run budget exhausted: spent $${spentUsd.toFixed(2)} of the $${capUsd.toFixed(2)} cap (VV_RUN_MAX_USD).`);
+  constructor(spentUsd: number, capUsd: number, next?: { step: string; estimateUsd: number }) {
+    super(
+      next
+        ? `Run budget too low for ${next.step}: spent $${spentUsd.toFixed(2)} of the $${capUsd.toFixed(2)} cap (VV_RUN_MAX_USD) and the step needs about $${next.estimateUsd.toFixed(2)}.`
+        : `Run budget exhausted: spent $${spentUsd.toFixed(2)} of the $${capUsd.toFixed(2)} cap (VV_RUN_MAX_USD).`
+    );
     this.name = "BudgetExceededError";
   }
 }

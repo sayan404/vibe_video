@@ -310,8 +310,8 @@ How to run it (`services/eval`):
 - `npm run eval -- --list` shows the cases and the variants.
 - `npm run eval -- --variant <name>` prints the plan and the estimated cost (about $0.8 per case) and spends nothing.
 - Spending is capped at $2 for a whole eval. That is the ceiling; `--max-usd` can only lower it.
-  - Each case's run budget is set to what is left, minus a $0.50 reserve for one step overshoot.
-  - Cases that no longer fit are skipped.
+  - Each case's run budget is set to what is left, minus a $0.15 margin.
+  - A case starts only if that covers the estimated cost of a whole video; otherwise it is skipped, so no money goes on a video that cannot finish.
   - Without `--cases`, only two cases run: CBSE 6 fractions and CBSE 9 Newton's second law.
 - Adding `--yes` runs it. It needs `DATABASE_URL` and API keys.
 - Variants:
@@ -389,7 +389,10 @@ Engine rules:
 - **Leases** are 60 s, renewed every 20 s while the step runs; a dead worker's step is re-queued within about a minute. A separate *maximum step time* (3 h) catches a step that is alive but stuck.
 - **State changes of one run are serialized** by locking its `runs` row, so two steps finishing together can't leave the run stuck as "active".
 - **Retries:** transient errors up to 5 tries (backoff 5 s, 10 s, 20 s...), a render timeout once, budget and other errors never (the steps already contain their own AI repair loops).
-- **Budget guardrail:** a run stops when its AI spend reaches `VV_RUN_MAX_USD` (default $10).
+- **Budget guardrail:** a run never spends more than `VV_RUN_MAX_USD` (default $10).
+  - A step starts only if the spend so far plus the step's estimated cost fits (`services/pipeline/stepCost.ts`).
+  - Estimates are token counts measured on the baseline eval, priced with the model each step is set to use.
+  - So a run stops before an expensive step it cannot afford, not after paying for codegen with no video to show.
 - **Serverless-friendly:** with no scheduled work the worker sends no queries, so a Neon database can suspend; the API wakes the worker when it schedules work. No LISTEN/NOTIFY is used, because Neon's pooled endpoint doesn't support it (milestone 6's live progress will poll or use the direct endpoint).
 - **Where the worker runs:** inside the web server by default (`apps/web/instrumentation.ts`), or separately with `npm run worker` and `VV_WORKER_IN_WEB=0`.
 - **Generate** runs today's fixed chain (research, storyboard, snippets, code, render, export, audio). Milestone 5 swaps in the AI-planned graph; the engine stays.
