@@ -221,7 +221,8 @@ export async function useRecordedVoice(
   // Convert outside the transaction (slow): mono, even loudness, leading silence trimmed.
   const dir = await ensureDir(path.join(runDirOf(runId), "voice"));
   const stamp = Date.now();
-  const raw = path.join(dir, `${sceneId}-${stamp}.${ext}`);
+  // Distinct name: a .wav upload would otherwise be both ffmpeg's input and its output.
+  const raw = path.join(dir, `${sceneId}-${stamp}.upload.${ext}`);
   const out = path.join(dir, `${sceneId}-${stamp}.wav`);
   await writeFile(raw, audio.bytes);
   await runInSandboxOrThrow({

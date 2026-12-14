@@ -106,3 +106,45 @@ export function assessProbe(report: ProbeReport, limits = qualityLimits()): Prob
 export function formatForRepair(items: string[]): string {
   return items.map((s, i) => `${i + 1}. ${s}`).join("\n");
 }
+
+/**
+ * The renderer reads frame timing from `# Frame N: Title` comments followed by
+ * `self.begin_frame(N, seconds)` (or literal `self.wait(s)`) and refuses scripts without
+ * them (render_entrypoint.py, _extract_metadata). The probe doesn't, so check the same
+ * rules here: a missing marker then goes to the fix step instead of failing the render.
+ */
+export function frameMarkerErrors(script: string): string[] {
+  const frameRe = /^\s*#\s*Frame\s+(\d+)\s*:?\s*(.*)$/;
+  const beginRe = /^\s*self\.begin_frame\(\s*\d+\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)/;
+  const specRe = /^\s*SPEC\s*=\s*\{.*?"seconds":\s*([0-9]+(?:\.[0-9]+)?)/;
+  const waitRe = /^\s*self\.wait\(\s*([0-9]+(?:\.[0-9]+)?)\s*\)/;
+  const frames: Array<{ id: number; planned?: number; waits: number }> = [];
+  for (const line of script.split(/\r?\n/)) {
+    const f = frameRe.exec(line);
+    if (f) {
+      frames.push({ id: Number(f[1]), waits: 0 });
+      continue;
+    }
+    const cur = frames[frames.length - 1];
+    if (!cur) continue;
+    const b = beginRe.exec(line) ?? (cur.planned === undefined ? specRe.exec(line) : null);
+    if (b) {
+      cur.planned = Number(b[1]);
+      continue;
+    }
+    const w = waitRe.exec(line);
+    if (w) cur.waits += Number(w[1]);
+  }
+  if (frames.length === 0) {
+    return [
+      "Frame contract error: the script has no '# Frame N: Title' comment, so the renderer can't time it. " +
+        "Put '# Frame 1: <title>' on its own line right before self.begin_frame(1, <seconds>).",
+    ];
+  }
+  const errors: string[] = [];
+  frames.forEach((f, i) => {
+    if (f.id !== i + 1) errors.push(`Frame contract error: frame comments must be numbered 1, 2, 3...; found '# Frame ${f.id}' where '# Frame ${i + 1}' was expected.`);
+    if ((f.planned ?? f.waits) <= 0) errors.push(`Frame contract error: '# Frame ${f.id}' has no self.begin_frame(${f.id}, <seconds>) after it.`);
+  });
+  return errors;
+}

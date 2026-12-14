@@ -10,7 +10,7 @@ import { collectFrameContractErrors } from "../gemini/manimGenerator.js";
 import { stripLineNumbers } from "../iteration/repair.js";
 import { documentedComponents, manimKnowledge } from "../knowledge/index.js";
 import { buildCaptionCues, burnCaptionsArgs, splitIntoCues, toSrt, wrapCue } from "./captions.js";
-import { assessProbe } from "./quality.js";
+import { assessProbe, frameMarkerErrors } from "./quality.js";
 import { estimateRunUsd, estimateStepUsd } from "./stepCost.js";
 import type { ProbeReport } from "./render.js";
 import {
@@ -236,5 +236,22 @@ describe("step cost estimates", () => {
   it("would have stopped the eval's second video before codegen, not after", () => {
     // Measured: $0.118 spent before codegen, run cap $0.68.
     assert.ok(0.118 + estimateStepUsd("phase3_manim_codegen") > 0.68);
+  });
+});
+
+describe("frame markers (same rules as the renderer)", () => {
+  const ok = ["class S(VVScene):", "    def construct(self):", "        # Frame 1: Intro", "        self.begin_frame(1, 6.5)", "        self.end_frame()"].join("\n");
+  it("accepts a script with numbered frame comments and begin_frame", () => {
+    assert.deepEqual(frameMarkerErrors(ok), []);
+    assert.deepEqual(frameMarkerErrors(`# Frame 1: A\nself.begin_frame(1, 3)\n# Frame 2: B\nself.begin_frame(2, 4)`), []);
+  });
+  it("rejects a script without '# Frame N:' comments", () => {
+    const errs = frameMarkerErrors(ok.replace("# Frame 1: Intro", "# Intro"));
+    assert.equal(errs.length, 1);
+    assert.match(errs[0]!, /no '# Frame N: Title' comment/);
+  });
+  it("rejects gaps in numbering and frames without a duration", () => {
+    assert.match(frameMarkerErrors(`# Frame 2: A\nself.begin_frame(2, 3)`).join("\n"), /numbered 1, 2, 3/);
+    assert.match(frameMarkerErrors(`# Frame 1: A\nself.play(x)`).join("\n"), /no self.begin_frame\(1/);
   });
 });

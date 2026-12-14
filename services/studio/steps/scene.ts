@@ -4,7 +4,7 @@ import path from "node:path";
 import { generateJson, generateText, type ClaudeTask } from "../../llm/claude.js";
 import { sceneKnowledge } from "../../knowledge/index.js";
 import type { ClaimedNode, GraphPatch } from "../../orchestrator/store.js";
-import { assessProbe, formatForRepair } from "../../pipeline/quality.js";
+import { assessProbe, formatForRepair, frameMarkerErrors } from "../../pipeline/quality.js";
 import { finalRenderQuality, runManimProbe, runManimRenderExecutor } from "../../pipeline/render.js";
 import { frameSecondsFor } from "../../pipeline/timing.js";
 import { framesAt, grabFrame, probeDurationSeconds } from "../../utils/videoFrames.js";
@@ -229,6 +229,8 @@ export async function checkStep(n: ClaimedNode): Promise<GraphPatch | void> {
     sceneName: sceneClassName(r.sceneId),
   });
   const verdict = assessProbe(probe);
+  // The renderer needs '# Frame N:' markers; the probe doesn't, so check them here.
+  verdict.errors.push(...frameMarkerErrors(await readFile(scene.code_path, "utf-8")));
   await writeFile(path.join(dir, `check.${attempt}.json`), JSON.stringify({ ...verdict, timeline: probe.timeline }, null, 2), "utf-8");
   const aiCode = SCENE_ROUTE_DEFS[scene.route].aiCode;
 

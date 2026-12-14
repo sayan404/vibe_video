@@ -12,7 +12,8 @@ import { signToken } from "./signing.js";
  * Where delivered videos live and how they are reached:
  * - local (default): files stay under runs/; links are /api/media/<signed token>.
  * - r2: Cloudflare R2 (S3 API), on when R2_ACCOUNT_ID, R2_ACCESS_KEY_ID,
- *   R2_SECRET_ACCESS_KEY and R2_BUCKET are set; links are presigned R2 URLs.
+ *   R2_SECRET_ACCESS_KEY and R2_BUCKET are set (plus R2_JURISDICTION for a US / EU / FedRAMP
+ *   bucket); links are presigned R2 URLs.
  * Links expire (default 1 h); a download link asks the browser to save the file.
  */
 
@@ -73,7 +74,7 @@ class R2Storage implements Storage {
   constructor(private bucket: string, accountId: string, accessKeyId: string, secretAccessKey: string) {
     this.client = new S3Client({
       region: "auto",
-      endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+      endpoint: r2Endpoint(accountId),
       credentials: { accessKeyId, secretAccessKey },
     });
   }
@@ -103,6 +104,16 @@ class R2Storage implements Storage {
       ResponseContentType: "video/mp4",
     }), { expiresIn: opts.ttlSeconds ?? DEFAULT_TTL });
   }
+}
+
+/**
+ * The bucket's S3 address. Buckets made with a jurisdiction (US, EU, FedRAMP; shown next to
+ * the bucket name in Cloudflare) answer only at <account>.<jurisdiction>.r2.cloudflarestorage.com:
+ * set R2_JURISDICTION=us / eu / fedramp for them, or the default address returns Access Denied.
+ */
+export function r2Endpoint(accountId: string, jurisdiction = process.env.R2_JURISDICTION): string {
+  const j = (jurisdiction ?? "").trim().toLowerCase().replace(/[^a-z]/g, "");
+  return `https://${accountId}.${j ? `${j}.` : ""}r2.cloudflarestorage.com`;
 }
 
 export function r2Configured(env: NodeJS.ProcessEnv = process.env): boolean {

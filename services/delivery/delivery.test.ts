@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 import { videoEmail } from "./email.js";
 import { directDatabaseUrl } from "./live.js";
 import { randomToken, signToken, verifyToken } from "./signing.js";
-import { downloadFileName, parseStoredObject, r2Configured, RUNS_ROOT, storage } from "./storage.js";
+import { downloadFileName, parseStoredObject, r2Configured, r2Endpoint, RUNS_ROOT, storage } from "./storage.js";
 
 process.env.VV_SIGNING_SECRET = "test-secret-0123456789abcdef";
 
@@ -37,6 +37,12 @@ describe("storage", () => {
   it("uses local disk unless R2 is fully configured", () => {
     assert.equal(r2Configured({ R2_ACCOUNT_ID: "a", R2_ACCESS_KEY_ID: "b", R2_SECRET_ACCESS_KEY: "c" }), false);
     assert.equal(r2Configured({ R2_ACCOUNT_ID: "a", R2_ACCESS_KEY_ID: "b", R2_SECRET_ACCESS_KEY: "c", R2_BUCKET: "d" }), true);
+  });
+
+  it("adds the jurisdiction to the R2 address when one is set", () => {
+    assert.equal(r2Endpoint("acc", ""), "https://acc.r2.cloudflarestorage.com");
+    assert.equal(r2Endpoint("acc", "us"), "https://acc.us.r2.cloudflarestorage.com");
+    assert.equal(r2Endpoint("acc", " EU "), "https://acc.eu.r2.cloudflarestorage.com");
   });
 
   it("signs local links to files under runs/ only", async () => {
