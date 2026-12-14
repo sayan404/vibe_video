@@ -53,14 +53,14 @@ Log in again (so the `docker` group applies), then check: `docker run --rm hello
 
 ```bash
 sudo mkdir -p /srv/vibe-video && sudo chown ubuntu:ubuntu /srv/vibe-video
-git clone -b feat/claude-pipeline-hardening https://github.com/sayan404/vibe_video.git /srv/vibe-video
+git clone -b feat/pipeline-hardening https://github.com/sayan404/vibe_video.git /srv/vibe-video
 ```
 If the repository is **private**, add a read-only deploy key first:
 ```bash
 ssh-keygen -t ed25519 -f ~/.ssh/vibe_video -N "" && cat ~/.ssh/vibe_video.pub
 ```
 GitHub → repo → Settings → Deploy keys → Add (read-only) → paste. Then clone with
-`GIT_SSH_COMMAND="ssh -i ~/.ssh/vibe_video" git clone -b feat/claude-pipeline-hardening git@github.com:sayan404/vibe_video.git /srv/vibe-video`
+`GIT_SSH_COMMAND="ssh -i ~/.ssh/vibe_video" git clone -b feat/pipeline-hardening git@github.com:sayan404/vibe_video.git /srv/vibe-video`
 and run `git -C /srv/vibe-video config core.sshCommand "ssh -i ~/.ssh/vibe_video"`.
 
 The folder for run files is shared by the app and the render containers (both run as user 10001):
