@@ -1,0 +1,15 @@
+# Keep the app image small and free of secrets and local data.
+**/node_modules
+**/.next
+**/.env
+**/.env.*
+!.env.example
+runs
+media
+evals/results
+.git
+**/__pycache__
+**/.pytest-tmp
+python/manim_renderer/media
+docs/hackathon_submission.md
+docs/video_metadata.md

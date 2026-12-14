@@ -1,0 +1,75 @@
+# Vibe Video on one server (docs/DEPLOY.md). Secrets come from apps/web/.env on the
+# server; nothing is published to the internet except through the Cloudflare tunnel.
+#
+#   docker compose up -d --build                 # app + tunnel + janitor
+#   docker compose --profile quick up -d         # temporary test URL (*.trycloudflare.com)
+#
+# The render image (vibe-video-render:latest) is built on the server by scripts/deploy.sh.
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/app/Dockerfile
+    image: vibe-video-app:latest
+    restart: unless-stopped
+    env_file: apps/web/.env
+    environment:
+      NODE_ENV: production
+      VV_SANDBOX_MODE: docker
+      VV_VERSION: ${VV_VERSION:-}
+    # Talks to the host Docker to start render containers (never runs generated code itself).
+    # DOCKER_GID: the host's docker group id (getent group docker), set in ./.env.
+    group_add: ["${DOCKER_GID:?set DOCKER_GID in ./.env (getent group docker | cut -d: -f3)}"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /srv/vibe-video/runs:/srv/vibe-video/runs
+    ports:
+      - "127.0.0.1:3000:3000"   # local only: health checks and SSH tunnels
+    cpus: 1.5
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 60s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+    logging: { driver: json-file, options: { max-size: "20m", max-file: "5" } }
+
+  # Cloudflare Tunnel for your domain (needs CLOUDFLARE_TUNNEL_TOKEN in .env next to this file).
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on: [app]
+    profiles: ["domain"]
+    logging: { driver: json-file, options: { max-size: "5m", max-file: "3" } }
+
+  # Temporary public URL without a domain (changes on every restart; for a first test only).
+  quick-tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://app:3000
+    depends_on: [app]
+    profiles: ["quick"]
+
+  # Deletes render scratch files older than 14 days (final videos and scene clips stay).
+  janitor:
+    image: alpine:3.20
+    restart: unless-stopped
+    volumes:
+      - /srv/vibe-video/runs:/srv/vibe-video/runs
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          find /srv/vibe-video/runs -mindepth 4 -type d -name media -mtime +14 -prune -exec rm -rf {} + 2>/dev/null
+          find /srv/vibe-video/runs -name joined.mp4 -mtime +14 -delete 2>/dev/null
+          find /srv/vibe-video/runs/_outbox -name '*.eml' -mtime +30 -delete 2>/dev/null
+          sleep 86400
+        done
+    cpus: 0.2
+    mem_limit: 64m
