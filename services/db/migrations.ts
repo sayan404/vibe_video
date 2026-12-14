@@ -283,6 +283,75 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX runs_user_idx ON runs (user_id, created_at DESC);
     `,
   },
+  {
+    version: 6,
+    name: "credits: packs, manual UPI payments, append-only ledger",
+    sql: `
+      -- How a run's build is paid for, fixed when its plan is approved.
+      ALTER TABLE runs ADD COLUMN billing text CHECK (billing IN ('free', 'credits', 'admin'));
+      UPDATE runs r SET billing = 'free'
+       WHERE kind = 'planned' AND user_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM nodes n WHERE n.run_id = r.run_id AND n.route = 'deliver');
+
+      -- Packs are data: change prices here (or later from an admin page) without a deploy.
+      CREATE TABLE credit_packs (
+        pack_id     text PRIMARY KEY,
+        name        text NOT NULL,
+        price_paise int NOT NULL CHECK (price_paise > 0),
+        credits     int NOT NULL CHECK (credits > 0),
+        active      boolean NOT NULL DEFAULT true,
+        sort        int NOT NULL DEFAULT 0,
+        created_at  timestamptz NOT NULL DEFAULT now()
+      );
+      INSERT INTO credit_packs (pack_id, name, price_paise, credits, sort) VALUES
+        ('starter', 'Starter', 19900, 200, 1),
+        ('creator', 'Creator', 49900, 525, 2),
+        ('pro', 'Pro', 99900, 1100, 3);
+
+      -- A UPI payment the user makes to the configured UPI ID and an admin checks by hand.
+      -- The pack's price and credits are copied in, so later price changes never alter it.
+      CREATE TABLE upi_payments (
+        payment_id   uuid PRIMARY KEY,
+        user_id      text NOT NULL REFERENCES users (id),
+        pack_id      text NOT NULL REFERENCES credit_packs (pack_id),
+        pack_name    text NOT NULL,
+        credits      int NOT NULL CHECK (credits > 0),
+        price_paise  int NOT NULL CHECK (price_paise > 0),
+        -- price plus a few paise, unique among open orders, so the admin can match it
+        amount_paise int NOT NULL CHECK (amount_paise >= price_paise),
+        ref_code     text NOT NULL UNIQUE,
+        utr          text,
+        status       text NOT NULL DEFAULT 'awaiting_utr'
+                     CHECK (status IN ('awaiting_utr', 'submitted', 'approved', 'rejected', 'expired')),
+        created_at   timestamptz NOT NULL DEFAULT now(),
+        submitted_at timestamptz,
+        reviewed_at  timestamptz,
+        reviewed_by  text,
+        note         text
+      );
+      CREATE UNIQUE INDEX upi_payments_utr_uq ON upi_payments (utr) WHERE utr IS NOT NULL AND status <> 'rejected';
+      CREATE UNIQUE INDEX upi_payments_open_amount_uq ON upi_payments (amount_paise) WHERE status IN ('awaiting_utr', 'submitted');
+      CREATE INDEX upi_payments_user_idx ON upi_payments (user_id, created_at DESC);
+      CREATE INDEX upi_payments_status_idx ON upi_payments (status, created_at);
+
+      -- Every credit change is a row; a balance is the sum of delta. (kind, ref) is unique,
+      -- so a retried purchase, hold or settlement is a no-op.
+      CREATE TABLE credit_ledger (
+        entry_id   bigserial PRIMARY KEY,
+        user_id    text NOT NULL REFERENCES users (id),
+        delta      int NOT NULL,
+        kind       text NOT NULL CHECK (kind IN ('purchase', 'hold', 'release', 'charge', 'admin')),
+        ref        text NOT NULL,
+        run_id     uuid,
+        payment_id uuid REFERENCES upi_payments (payment_id),
+        data       jsonb NOT NULL DEFAULT '{}'::jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (kind, ref)
+      );
+      CREATE INDEX credit_ledger_user_idx ON credit_ledger (user_id, entry_id DESC);
+      CREATE INDEX credit_ledger_run_idx ON credit_ledger (run_id) WHERE run_id IS NOT NULL;
+    `,
+  },
 ];
 
 const MIGRATION_LOCK = 727_274_001;

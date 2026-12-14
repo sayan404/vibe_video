@@ -34,19 +34,6 @@ export default async function HomePage() {
         }} />
 
         <div className="animate-fade-in" style={{ maxWidth: 800 }}>
-          <div className="animate-fade-in" style={{ 
-            display: "inline-block", 
-            padding: "8px 16px", 
-            borderRadius: "100px", 
-            backgroundColor: "rgba(168, 85, 247, 0.1)", 
-            color: "#a855f7", 
-            fontSize: 13, 
-            fontWeight: 700,
-            marginBottom: 24,
-            border: "1px solid rgba(168, 85, 247, 0.2)",
-          }}>
-            Powered by Gemini 3
-          </div>
           <h1 style={{ 
             fontSize: "clamp(2.5rem, 8vw, 5rem)", 
             fontWeight: 800, 
@@ -68,7 +55,7 @@ export default async function HomePage() {
             lineHeight: 1.6
           }}>
             Experience the most beautiful way to visualize computer science. 
-            Vibe Video uses Gemini multimodal AI and Manim to create professional 
+            Vibe Video uses Claude and Manim to create professional 
             educational videos in minutes.
           </p>
           <div style={{ marginTop: 40, display: "flex", gap: 16, justifyContent: "center" }}>
@@ -105,9 +92,8 @@ export default async function HomePage() {
 
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 24 }}>
           {[
-            { title: "Gemini 3 Integration", desc: "Uses the latest multimodal capabilities for deep algorithm research and storyboard generation.", icon: "💎" },
             { title: "Manim Visuals", desc: "Native support for Grant Sanderson's Manim library, ensuring world-class mathematical animations.", icon: "🎨" },
-            { title: "High-Accuracy TTS", desc: "Multiple providers including Deepgram, OpenAI, and Gemini for cristal-clear narration.", icon: "🎙️" },
+            { title: "High-Accuracy TTS", desc: "Clear narration in English (Deepgram), Hindi and Bengali (Sarvam), or record your own voice.", icon: "🎙️" },
             { title: "Iterative Refinement", desc: "Our AI critique loop fixes bugs and improves animation flow automatically.", icon: "🔄" },
             { title: "Background Processing", desc: "Generate complex long-form videos while you work on other tasks.", icon: "⚡" },
             { title: "Professional Export", desc: "Get studio-quality MP4 exports ready for YouTube, Education, or Social Media.", icon: "🎬" }
@@ -131,7 +117,7 @@ export default async function HomePage() {
 
           <div style={{ display: "grid", gap: 32 }}>
             {[
-              { step: "01", title: "Algorithm Research", desc: "Gemini parses the topic and generates a deep technical document explaining the core concepts." },
+              { step: "01", title: "Algorithm Research", desc: "Claude studies the topic and plans the video scene by scene, matched to your class and syllabus." },
               { step: "02", title: "Manim Codegen", desc: "Your video acts as a storyboard which is converted into a high-performance Manim script." },
               { step: "03", title: "AI Refinement", desc: "Our critique engine watches the rendered draft and fixes any glitches or timing issues." },
               { step: "04", title: "Professional Narration", desc: "Choose your voice and the system merges it with the finalized visuals." }

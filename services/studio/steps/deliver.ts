@@ -1,6 +1,8 @@
 import { copyFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { settleRunHolds } from "../../billing/credits.js";
+import { withTx } from "../../db/pool.js";
 import { publishVideo } from "../../delivery/videos.js";
 import { generateJson } from "../../llm/claude.js";
 import { mergeArtifacts, type ClaimedNode, type GraphPatch } from "../../orchestrator/store.js";
@@ -107,9 +109,12 @@ export async function deliverStep(n: ClaimedNode): Promise<GraphPatch> {
   const final = path.join(deliveryDir(n.runId, round), "final.mp4");
   const stored = await publishVideo(n.runId, round, final);
   const seconds = await probeDurationSeconds(final).catch(() => undefined);
+  // Charge the real cost of this round (at most what was held) and give back the rest.
+  // Idempotent, so a retried deliver step never charges twice.
+  const charged = await withTx((c) => settleRunHolds(c, n.runId, "charge"));
   return {
     stage: "COMPLETED",
-    events: [{ kind: "delivered", nodeId: n.nodeId, data: { round, storage: stored.backend, seconds } }],
+    events: [{ kind: "delivered", nodeId: n.nodeId, data: { round, storage: stored.backend, seconds, charged } }],
     notify: [{ kind: "video_ready", key: `ready:r${round}`, data: { round, seconds } }],
   };
 }

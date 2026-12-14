@@ -61,9 +61,9 @@ export function usdToInrRate(): number {
   return numberEnv("VV_USD_INR", 90);
 }
 
-/** Credits charged per INR of AI cost (decision: 3x). */
+/** Credits charged per INR of AI cost (decision 2026-12-15: 5x). */
 export function creditMarkup(): number {
-  return numberEnv("VV_CREDIT_MARKUP", 3);
+  return numberEnv("VV_CREDIT_MARKUP", 5);
 }
 
 /** TTS price in USD per 1,000 characters. Check the provider's current price list. */

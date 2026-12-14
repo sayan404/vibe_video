@@ -96,8 +96,8 @@ export function StudioCreateForm() {
     if (!classes.includes(classLevel)) setClassLevel(classes[0]!);
   }, [classes, classLevel]);
 
-  // Free allowance until payments exist (admins: unlimited).
-  const [allowance, setAllowance] = useState<{ unlimited: boolean; videosUsed: number; videosAllowed: number; plansUsed: number; plansAllowed: number } | null>(null);
+  // Free allowance, then credits (admins: unlimited).
+  const [allowance, setAllowance] = useState<Allowance | null>(null);
   useEffect(() => {
     fetch("/api/studio").then((r) => (r.ok ? r.json() : null)).then((d) => setAllowance(d?.allowance ?? null)).catch(() => undefined);
   }, []);
@@ -161,20 +161,32 @@ export function StudioCreateForm() {
           </select>
         </Field>
       </div>
-      {error && <div style={{ color: C.bad, fontSize: 14 }}>{error}</div>}
+      {error && <ErrorText text={error} size={14} />}
       <div>
         <Button kind="primary" disabled={busy || request.trim().length < 3} onClick={submit}>
           {busy ? "Starting..." : "Plan my video"}
         </Button>
         <span style={{ color: C.soft, fontSize: 13, marginLeft: 12 }}>You review the plan before anything is built.</span>
         {allowance && !allowance.unlimited && (
-          <div style={{ color: outOfVideos || outOfPlans ? C.warn : C.soft, fontSize: 13, marginTop: 10 }}>
-            {outOfVideos || outOfPlans
-              ? "You have used your free videos. Paid plans are coming soon."
-              : `Free videos: ${allowance.videosAllowed - allowance.videosUsed} of ${allowance.videosAllowed} left.`}
+          <div style={{ color: (outOfVideos || outOfPlans) && allowance.credits <= 0 ? C.warn : C.soft, fontSize: 13, marginTop: 10 }}>
+            {outOfVideos ? "Free videos used" : `Free videos: ${allowance.videosAllowed - allowance.videosUsed} of ${allowance.videosAllowed} left`}
+            {" · "}Credits: {allowance.credits.toLocaleString()}
+            {" · "}<a href="/credits" style={{ color: C.run, fontWeight: 700 }}>{allowance.credits > 0 ? "Credits" : "Buy credits"}</a>
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+interface Allowance { unlimited: boolean; videosUsed: number; videosAllowed: number; plansUsed: number; plansAllowed: number; credits: number }
+
+/** An error message; ones about credits get a link to the Credits page. */
+function ErrorText({ text, size = 13 }: { text: string; size?: number }) {
+  return (
+    <div style={{ color: C.bad, fontSize: size }}>
+      {text}
+      {/credits/i.test(text) && <> <a href="/credits" style={{ color: C.run, fontWeight: 700 }}>Buy credits</a></>}
     </div>
   );
 }
@@ -185,7 +197,12 @@ function Field({ name, children }: { name: string; children: ReactNode }) {
 
 // ---- list -----------------------------------------------------------------------------
 
-interface Summary { runId: string; createdAt: string; stage: string | null; status: string; request: string; title: string | null }
+/** "15 Dec 2026, 12:41 am" in the viewer's own time zone. */
+function when(iso: string): string {
+  return new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+interface Summary { runId: string; createdAt: string; videoReadyAt: string | null; stage: string | null; status: string; request: string; title: string | null }
 
 export function StudioRunsList() {
   const [runs, setRuns] = useState<Summary[] | null>(null);
@@ -201,7 +218,9 @@ export function StudioRunsList() {
           style={{ ...card, padding: 18, textDecoration: "none", color: "inherit", display: "flex", justifyContent: "space-between", gap: 16 }}>
           <div>
             <div style={{ fontWeight: 700 }}>{r.title ?? r.request.slice(0, 90)}</div>
-            <div style={{ color: C.soft, fontSize: 12, marginTop: 4 }}>{new Date(r.createdAt).toLocaleString()}</div>
+            <div style={{ color: C.soft, fontSize: 12, marginTop: 4 }}>
+              {r.videoReadyAt ? <>Video made {when(r.videoReadyAt)} · </> : null}Started {when(r.createdAt)}
+            </div>
           </div>
           <StageBadge stage={r.stage} />
         </a>
@@ -228,6 +247,8 @@ interface SceneCard {
 
 interface View {
   runId: string;
+  createdAt: string;
+  videoReadyAt: string | null;
   stage: string | null;
   status: string;
   input: { request: string; seconds: number; curriculum: Curriculum; voice: boolean; language?: "en" | "hi" | "bn" };
@@ -249,6 +270,10 @@ interface View {
   videoRound: number | null;
   share: { token: string; round: number; createdAt: string; views: number } | null;
   review: { score: number; findings: string[] } | null;
+  credits: {
+    billing: "free" | "credits" | "admin" | null; held: number; charged: number;
+    quote: { expected: number; hold: number } | null; refineHold: number; usedSoFar: number;
+  };
 }
 
 export function StudioRunView({ runId }: { runId: string }) {
@@ -256,6 +281,7 @@ export function StudioRunView({ runId }: { runId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const [live, setLive] = useState<"connecting" | "live" | "polling">("connecting");
+  const [isAdmin, setIsAdmin] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -263,6 +289,7 @@ export function StudioRunView({ runId }: { runId: string }) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
       setView(data.run);
+      setIsAdmin(Boolean(data.viewer?.isAdmin));
       setError(null);
     } catch (e) {
       setError(String(e instanceof Error ? e.message : e));
@@ -326,10 +353,11 @@ export function StudioRunView({ runId }: { runId: string }) {
           <StageBadge stage={view.stage} />
         </div>
         <div style={{ color: C.soft, fontSize: 13, marginTop: 12 }}>
-          AI cost so far ${view.usage.usd.toFixed(2)} (cap ${view.budgetUsd.toFixed(2)})
+          {view.videoReadyAt ? <>Video made {when(view.videoReadyAt)} · </> : <>Started {when(view.createdAt)} · </>}
+          <CreditsLine view={view} isAdmin={isAdmin} />
           {waiting && <span> · {live === "live" ? "live" : "updating every few seconds"}</span>}
         </div>
-        {error && <div style={{ color: C.bad, fontSize: 13, marginTop: 8 }}>{error}</div>}
+        {error && <div style={{ marginTop: 8 }}><ErrorText text={error} /></div>}
       </header>
 
       {(view.stage === "UNDERSTANDING" || view.stage === "PLANNING") && (
@@ -338,7 +366,7 @@ export function StudioRunView({ runId }: { runId: string }) {
         </div>
       )}
       {view.stage === "NEEDS_INPUT" && view.questions && <Questions view={view} act={act} />}
-      {view.stage === "AWAITING_APPROVAL" && view.plan && <PlanReview key={view.plan.version} view={view} act={act} />}
+      {view.stage === "AWAITING_APPROVAL" && view.plan && <PlanReview key={view.plan.version} view={view} act={act} isAdmin={isAdmin} />}
       {(view.stage === "BUILDING" || view.stage === "DELIVERING") && (
         <div className="glass" style={{ ...card, padding: 16, color: C.soft, fontSize: 14 }}>
           You can close this tab: the video keeps building, and this page shows where it got to when you come back.
@@ -346,7 +374,7 @@ export function StudioRunView({ runId }: { runId: string }) {
       )}
       {view.hasVideo && view.video && <FinalVideo view={view} act={act} />}
       {view.scenes.length > 0 && <SceneGrid view={view} />}
-      {view.stage === "COMPLETED" && <Refine act={act} />}
+      {view.stage === "COMPLETED" && <Refine act={act} hold={isAdmin ? 0 : view.credits.refineHold} />}
       {(view.stage === "BUILDING" || view.stage === "DELIVERING") && (
         <div><Button kind="danger" onClick={() => { if (confirm("Stop building this video?")) void act("cancel"); }}>Cancel</Button></div>
       )}
@@ -386,8 +414,27 @@ function Questions({ view, act }: { view: View; act: (a: string, b?: unknown) =>
   );
 }
 
-function PlanReview({ view, act }: { view: View; act: (a: string, b?: unknown) => Promise<void> }) {
+/** How the video is paid: credits for users, the raw AI cost too for admins. */
+function CreditsLine({ view, isAdmin }: { view: View; isAdmin: boolean }) {
+  const c = view.credits;
+  const paid = c.billing === "free" ? "Free video" : c.billing === "admin" ? "Admin (no charge)"
+    : c.billing === "credits" ? `${c.charged.toLocaleString()} credits charged${c.held ? ` · ${c.held.toLocaleString()} held` : ""}` : "Planning is free";
+  return (
+    <>
+      {paid}
+      {c.billing === "free" && c.charged > 0 && <> · {c.charged.toLocaleString()} credits for changes</>}
+      {c.billing === "free" && c.held > 0 && <> · {c.held.toLocaleString()} held</>}
+      {isAdmin && <> · AI cost ${view.usage.usd.toFixed(2)} = {c.usedSoFar} credits (cap ${view.budgetUsd.toFixed(2)})</>}
+    </>
+  );
+}
+
+function PlanReview({ view, act, isAdmin }: { view: View; act: (a: string, b?: unknown) => Promise<void>; isAdmin: boolean }) {
   const plan = view.plan!;
+  const [allowance, setAllowance] = useState<Allowance | null>(null);
+  useEffect(() => {
+    fetch("/api/studio").then((r) => (r.ok ? r.json() : null)).then((d) => setAllowance(d?.allowance ?? null)).catch(() => undefined);
+  }, []);
   const [title, setTitle] = useState(plan.plan.title);
   const [scenes, setScenes] = useState<SceneCard[]>(plan.plan.scenes);
   const [dirty, setDirty] = useState(false);
@@ -435,7 +482,18 @@ function PlanReview({ view, act }: { view: View; act: (a: string, b?: unknown) =
         <div className="brand" style={{ fontWeight: 800, fontSize: "1.2rem" }}>The plan · {scenes.length} scenes · about {Math.round(totalSeconds)} s</div>
         <div style={{ color: C.soft, fontSize: 14 }}>{plan.plan.summary}</div>
         <Field name="Video title"><input style={input} value={title} onChange={(e) => { setTitle(e.target.value); setDirty(true); }} /></Field>
-        <div style={{ color: C.soft, fontSize: 13 }}>Estimated AI cost to build: about ${plan.estimateUsd.toFixed(2)}</div>
+        <div style={{ color: C.soft, fontSize: 13 }}>
+          {isAdmin && <>Estimated AI cost to build: about ${plan.estimateUsd.toFixed(2)}. </>}
+          {allowance && !allowance.unlimited && view.credits.quote && (
+            allowance.videosUsed < allowance.videosAllowed
+              ? <>This video is free ({allowance.videosAllowed - allowance.videosUsed} free {allowance.videosAllowed - allowance.videosUsed === 1 ? "video" : "videos"} left).</>
+              : <>
+                  This video costs about <b>{view.credits.quote.expected} credits</b>. Approving holds {view.credits.quote.hold}; you pay the
+                  real cost when it is ready and the rest comes back (all of it if the video fails). You have {allowance.credits.toLocaleString()}.
+                  {allowance.credits < view.credits.quote.hold && <> <a href="/credits" style={{ color: C.run, fontWeight: 700 }}>Buy credits</a></>}
+                </>
+          )}
+        </div>
         {warnings.length > 0 && (
           <div style={{ color: C.warn, fontSize: 13 }}>
             {warnings.map((w) => <div key={w}>⚠ {w}</div>)}
@@ -462,7 +520,7 @@ function PlanReview({ view, act }: { view: View; act: (a: string, b?: unknown) =
         </div>
       ))}
       <div className="glass" style={{ ...card, display: "grid", gap: 12 }}>
-        {err && <div style={{ color: C.bad, fontSize: 13 }}>{err}</div>}
+        {err && <ErrorText text={err} />}
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <Button kind="primary" disabled={!!busy} onClick={() => run("approve", async () => { if (dirty) await save(); await act("approve"); })}>
             {busy === "approve" ? "Starting..." : dirty ? "Save and build" : "Approve and build"}
@@ -705,17 +763,20 @@ function FinalVideo({ view, act }: { view: View; act: (a: string, b?: unknown) =
   );
 }
 
-function Refine({ act }: { act: (a: string, b?: unknown) => Promise<void> }) {
+function Refine({ act, hold }: { act: (a: string, b?: unknown) => Promise<void>; hold: number }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   return (
     <section className="glass" style={{ ...card, display: "grid", gap: 10 }}>
       <div className="brand" style={{ fontWeight: 800, fontSize: "1.2rem" }}>Change something</div>
-      <div style={{ color: C.soft, fontSize: 13 }}>Only the scenes your change touches are rebuilt.</div>
+      <div style={{ color: C.soft, fontSize: 13 }}>
+        Only the scenes your change touches are rebuilt.
+        {hold > 0 && <> A change holds {hold} credits; you pay its real cost when it is ready and the rest comes back.</>}
+      </div>
       <textarea style={{ ...input, minHeight: 64 }} value={text} onChange={(e) => setText(e.target.value)}
         placeholder="e.g. Scene 3 is too fast; and add a final scene with a practice question" />
-      {err && <div style={{ color: C.bad, fontSize: 13 }}>{err}</div>}
+      {err && <ErrorText text={err} />}
       <div>
         <Button kind="primary" disabled={busy || text.trim().length < 3} onClick={async () => {
           setBusy(true);

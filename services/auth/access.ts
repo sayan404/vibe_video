@@ -6,9 +6,10 @@ import { getPool, type Db } from "../db/pool.js";
  *   "not found", so run ids reveal nothing).
  * - Admins (VV_ADMIN_EMAILS) see every run, including runs made before login existed,
  *   and are the only ones who can use the older phase pipeline.
- * - Anyone can sign up with Google. Until payments exist each account gets a small free
- *   allowance: VV_FREE_VIDEOS videos (a video counts once its plan is approved, when the
- *   build starts spending) and VV_FREE_PLANS planned runs. Admins have no limit.
+ * - Anyone can sign up with Google. Each account gets a small free allowance:
+ *   VV_FREE_VIDEOS videos (a video counts once its plan is approved, when the build starts
+ *   spending) and VV_FREE_PLANS planned runs. After that videos are paid with credits
+ *   (services/billing). Admins have no limit and pay nothing.
  */
 
 export interface Viewer {
@@ -19,9 +20,9 @@ export interface Viewer {
   isAdmin: boolean;
 }
 
-/** Refused access: 401 (not signed in), 403 (not allowed), 404 (not yours or missing). */
+/** Refused access: 401 (not signed in), 402 (not enough credits), 403 (not allowed), 404 (not yours or missing). */
 export class AccessError extends Error {
-  constructor(public readonly status: 401 | 403 | 404, message: string) {
+  constructor(public readonly status: 401 | 402 | 403 | 404, message: string) {
     super(message);
     this.name = "AccessError";
   }
@@ -70,6 +71,8 @@ export interface Allowance {
   videosAllowed: number;
   plansUsed: number;
   plansAllowed: number;
+  /** Credit balance (1 credit = ₹1). */
+  credits: number;
 }
 
 function limit(name: string, fallback: number): number {
@@ -78,10 +81,10 @@ function limit(name: string, fallback: number): number {
 }
 
 export async function allowanceFor(viewer: Pick<Viewer, "userId" | "isAdmin">, c?: Db): Promise<Allowance> {
-  const { rows } = await (c ?? getPool()).query<{ plans: number; videos: number }>(
+  const { rows } = await (c ?? getPool()).query<{ plans: number; videos: number; balance: number }>(
     `SELECT count(*)::int AS plans,
-            count(*) FILTER (WHERE EXISTS (
-              SELECT 1 FROM nodes n WHERE n.run_id = r.run_id AND n.route = 'deliver'))::int AS videos
+            count(*) FILTER (WHERE r.billing = 'free')::int AS videos,
+            (SELECT coalesce(sum(delta), 0)::int FROM credit_ledger WHERE user_id = $1) AS balance
      FROM runs r WHERE r.user_id = $1 AND r.kind = 'planned'`,
     [viewer.userId]
   );
@@ -91,6 +94,7 @@ export async function allowanceFor(viewer: Pick<Viewer, "userId" | "isAdmin">, c
     videosAllowed: limit("VV_FREE_VIDEOS", 2),
     plansUsed: rows[0]?.plans ?? 0,
     plansAllowed: limit("VV_FREE_PLANS", 6),
+    credits: rows[0]?.balance ?? 0,
   };
 }
 
@@ -102,15 +106,14 @@ export async function lockUser(c: Db, userId: string): Promise<void> {
 export async function assertCanPlan(owner: Pick<Viewer, "userId" | "isAdmin">, c?: Db): Promise<void> {
   if (owner.isAdmin) return;
   const a = await allowanceFor(owner, c);
-  if (a.plansUsed >= a.plansAllowed) {
-    throw new AccessError(403, `You have used your ${a.plansAllowed} free video plans. Paid plans are coming soon.`);
+  // Planning past the free plans is open to anyone with credits (the build is what they pay for).
+  if (a.plansUsed >= a.plansAllowed && a.credits <= 0) {
+    throw new AccessError(402, `You have used your ${a.plansAllowed} free video plans. Buy credits on the Credits page to plan more.`);
   }
 }
 
-export async function assertCanBuild(owner: Pick<Viewer, "userId" | "isAdmin">, c?: Db): Promise<void> {
-  if (owner.isAdmin) return;
+/** Whether the owner still has a free video (a video counts once its plan is approved). */
+export async function hasFreeVideo(owner: Pick<Viewer, "userId" | "isAdmin">, c?: Db): Promise<boolean> {
   const a = await allowanceFor(owner, c);
-  if (a.videosUsed >= a.videosAllowed) {
-    throw new AccessError(403, `You have made your ${a.videosAllowed} free videos. Paid plans are coming soon.`);
-  }
+  return a.videosUsed < a.videosAllowed;
 }

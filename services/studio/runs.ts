@@ -9,7 +9,8 @@ import {
   type NodeRow, type RunStage,
 } from "../orchestrator/store.js";
 import { getPool } from "../db/pool.js";
-import { assertCanBuild, assertCanPlan, lockUser, type Viewer } from "../auth/access.js";
+import { assertCanPlan, hasFreeVideo, lockUser, type Viewer } from "../auth/access.js";
+import { creditsForUsd, holdForRound, quoteFor, runCredits, runSpentUsd, type RunCredits } from "../billing/credits.js";
 import { hostPath, runInSandboxOrThrow } from "../sandbox/runner.js";
 import { probeDurationSeconds } from "../utils/videoFrames.js";
 import { activeShareLink, videoLinks, type ShareLink, type VideoLinks } from "../delivery/videos.js";
@@ -21,7 +22,7 @@ import {
 } from "./db.js";
 import { validatePlan } from "./guardrails.js";
 import { ensureDir, runDirOf, slash } from "./paths.js";
-import { SCENE_ROUTE_DEFS } from "./registry.js";
+import { estimateStepUsd, SCENE_ROUTE_DEFS } from "./registry.js";
 import { PlanEditSchema, type IntakeQuestion, type Plan, type QaVerdict, type SceneSpec } from "./schemas.js";
 import { estimatePlanUsd } from "./steps/planning.js";
 import { secondsForAudio } from "./steps/scene.js";
@@ -141,13 +142,23 @@ export async function regeneratePlan(runId: string, feedback: string): Promise<v
 export async function approvePlan(runId: string, actor: Actor = null): Promise<void> {
   await scheduleGraph(runId, async ({ c, run }) => {
     requireStage(run.stage, ["AWAITING_APPROVAL"], "approve the plan");
-    if (actor) {
-      // The build is what spends: one free video is used when a plan is approved.
-      await lockUser(c, actor.userId);
-      await assertCanBuild(actor, c);
-    }
     const plan = await getPlan(runId, run.plan_version, c);
     if (!plan) throw new StageError(run.stage, "approve (no plan)");
+    if (actor) {
+      // The build is what spends: admins pay nothing, then a free video, then credits.
+      await lockUser(c, actor.userId);
+      let billing: "admin" | "free" | "credits" = "admin";
+      if (!actor.isAdmin) {
+        billing = (await hasFreeVideo(actor, c)) ? "free" : "credits";
+        if (billing === "credits") {
+          await holdForRound(c, {
+            userId: actor.userId, runId, round: 0, baselineCredits: 0, what: "This video",
+            quote: quoteFor(await runSpentUsd(runId), estimatePlanUsd(plan.plan)),
+          });
+        }
+      }
+      await c.query("UPDATE runs SET billing = $2 WHERE run_id = $1", [runId, billing]);
+    }
     await approvePlanRow(runId, plan.version, c);
     for (const [i, s] of plan.plan.scenes.entries()) {
       await insertSceneVersion({ runId, sceneId: s.id, version: 1, position: i + 1, route: s.route, spec: s }, c);
@@ -170,12 +181,27 @@ export async function stopRun(runId: string, how: "CANCELLED" | "DISCARDED"): Pr
   await cancelPlannedRun(runId, how);
 }
 
-export async function refineRun(runId: string, request: string): Promise<void> {
+/** Expected AI cost of one change after delivery: the refine call plus about two scene rebuilds. */
+export function refineEstimateUsd(): number {
+  const scene = estimateStepUsd("narrate") + estimateStepUsd("build") + 0.5 * estimateStepUsd("fix") + estimateStepUsd("qa");
+  return Math.round((estimateStepUsd("refine") + 2 * scene) * 100) / 100;
+}
+
+export async function refineRun(runId: string, request: string, actor: Actor = null): Promise<void> {
   const text = request.trim();
   if (text.length < 3) throw new Error("Describe the change you want.");
-  await scheduleGraph(runId, async ({ run, nodes }) => {
+  const spent = actor && !actor.isAdmin ? await runSpentUsd(runId) : 0;
+  await scheduleGraph(runId, async ({ c, run, nodes }) => {
     requireStage(run.stage, ["COMPLETED"], "refine");
     const round = nodes.filter((x) => x.route === "assemble").length;
+    if (actor && !actor.isAdmin) {
+      // Changes are paid with credits, also on a free video: hold now, charge the real cost on delivery.
+      await lockUser(c, actor.userId);
+      await holdForRound(c, {
+        userId: actor.userId, runId, round, baselineCredits: creditsForUsd(spent), what: "This change",
+        quote: quoteFor(0, refineEstimateUsd()),
+      });
+    }
     return { stage: "BUILDING", addNodes: [node("refine", `refine.${round}`, null, { request: text.slice(0, 2000), round })] };
   }, "user");
   wakeWorkers();
@@ -288,6 +314,8 @@ export interface PlannedRunView {
   runId: string;
   kind: "planned";
   createdAt: string;
+  /** When the latest video was delivered (null until there is one). */
+  videoReadyAt: string | null;
   stage: string | null;
   status: string;
   input: PlannedRunInput;
@@ -307,6 +335,15 @@ export interface PlannedRunView {
   videoRound: number | null;
   share: ShareLink | null;
   review: unknown;
+  /** Credits: how the run is paid, what is held and charged, and quotes for the next steps. */
+  credits: RunCredits & {
+    /** Before approval: what building this plan would hold (and is expected to cost), if paid with credits. */
+    quote: { expected: number; hold: number } | null;
+    /** What one change after delivery holds. */
+    refineHold: number;
+    /** Credits so far at the real AI cost (planning included). */
+    usedSoFar: number;
+  };
 }
 
 const ROUTE_ORDER = ["intake", "research", "plan", "narrate", "build", "check", "fix", "render", "qa", "degrade",
@@ -376,6 +413,9 @@ export async function getPlannedRunView(runId: string): Promise<PlannedRunView> 
     .filter((x) => x.route === "deliver" && x.status === "succeeded")
     .map((x) => parseStepId(x.node_id).round ?? 0);
   const delivered = deliveredRounds.length ? Math.max(...deliveredRounds) : null;
+  const readyTimes = nodes
+    .filter((x) => x.route === "deliver" && x.status === "succeeded" && x.finished_at)
+    .map((x) => x.finished_at!.getTime());
   const openQuestions = run.stage === "NEEDS_INPUT" ? questions.filter((q) => !q.answers).at(-1) : undefined;
   const reviewPath = (run.artifacts as Record<string, string | undefined>)?.critiqueJson;
   const review = reviewPath ? await readFile(reviewPath, "utf-8").then(JSON.parse).catch(() => null) : null;
@@ -384,6 +424,7 @@ export async function getPlannedRunView(runId: string): Promise<PlannedRunView> 
     runId,
     kind: "planned",
     createdAt: run.created_at.toISOString(),
+    videoReadyAt: readyTimes.length ? new Date(Math.max(...readyTimes)).toISOString() : null,
     stage: run.stage,
     status: run.status,
     input: run.input as PlannedRunInput,
@@ -406,6 +447,12 @@ export async function getPlannedRunView(runId: string): Promise<PlannedRunView> 
     videoRound: delivered,
     share: await activeShareLink(runId),
     review,
+    credits: {
+      ...(await runCredits(runId, run.billing ?? null)),
+      quote: latestPlan && run.stage === "AWAITING_APPROVAL" ? quoteFor(usage.usd, estimatePlanUsd(latestPlan.plan)) : null,
+      refineHold: quoteFor(0, refineEstimateUsd()).hold,
+      usedSoFar: creditsForUsd(usage.usd),
+    },
   };
 }
 
@@ -423,6 +470,8 @@ export async function sceneThumbPath(runId: string, sceneId: string): Promise<st
 export interface PlannedRunSummary {
   runId: string;
   createdAt: string;
+  /** When the latest video was delivered (null until there is one). */
+  videoReadyAt: string | null;
   stage: string | null;
   status: string;
   request: string;
@@ -434,15 +483,19 @@ export async function listPlannedRuns(viewer: Actor = null, limit = 100): Promis
   await ensureReady();
   const all = !viewer || viewer.isAdmin;
   const { rows } = await getPool().query<{
-    run_id: string; created_at: Date; stage: string | null; status: string; input: { request?: string }; brief: { title?: string } | null;
+    run_id: string; created_at: Date; ready_at: Date | null; stage: string | null; status: string; input: { request?: string }; brief: { title?: string } | null;
   }>(
-    `SELECT run_id, created_at, stage, status, input, brief FROM runs
+    `SELECT run_id, created_at, stage, status, input, brief,
+       (SELECT max(n.finished_at) FROM nodes n
+        WHERE n.run_id = runs.run_id AND n.route = 'deliver' AND n.status = 'succeeded') AS ready_at
+     FROM runs
      WHERE kind = 'planned' AND ($2::boolean OR user_id = $3)
      ORDER BY created_at DESC LIMIT $1`,
     [limit, all, viewer?.userId ?? null]
   );
   return rows.map((r) => ({
-    runId: r.run_id, createdAt: r.created_at.toISOString(), stage: r.stage, status: r.status,
+    runId: r.run_id, createdAt: r.created_at.toISOString(), videoReadyAt: r.ready_at ? r.ready_at.toISOString() : null,
+    stage: r.stage, status: r.status,
     request: r.input?.request ?? "", title: r.brief?.title ?? null,
   }));
 }

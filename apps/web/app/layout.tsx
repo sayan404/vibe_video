@@ -93,6 +93,8 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
             <a href="/studio" style={{ color: "#fff", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>Studio</a>
             <a href="/#features" style={{ color: "var(--text-secondary)", fontSize: 14, fontWeight: 500, textDecoration: "none" }}>Features</a>
             <a href="/#how-it-works" style={{ color: "var(--text-secondary)", fontSize: 14, fontWeight: 500, textDecoration: "none" }}>How it works</a>
+            {viewer && <a href="/credits" style={{ color: "#fff", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>Credits</a>}
+            {viewer?.isAdmin && <a href="/admin/payments" style={{ color: "#fff", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>Payments</a>}
             {viewer?.isAdmin && (
             <a href="/dashboard" style={{ 
               backgroundColor: "#fff",

@@ -9,8 +9,8 @@ export const dynamic = "force-dynamic";
 export async function GET(req: Request, { params }: { params: Promise<{ runId: string }> }) {
   try {
     const { runId } = await params;
-    await requireRunAccess(req, runId);
-    return NextResponse.json({ run: await getPlannedRunView(runId) });
+    const viewer = await requireRunAccess(req, runId);
+    return NextResponse.json({ run: await getPlannedRunView(runId), viewer: { isAdmin: viewer.isAdmin } });
   } catch (error) {
     return errorResponse(error, "Get planned run");
   }

@@ -41,7 +41,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ runId: 
         await stopRun(runId, "DISCARDED");
         return NextResponse.json({ ok: true });
       case "refine":
-        await refineRun(runId, Text.parse(body).text);
+        await refineRun(runId, Text.parse(body).text, viewer);
         return NextResponse.json({ ok: true });
       case "share":
         return NextResponse.json({ share: await createShareLink(runId) });

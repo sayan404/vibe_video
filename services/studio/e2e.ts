@@ -29,7 +29,10 @@ const { subscribeRunEvents } = await import("../delivery/live.js");
 const { verifyToken } = await import("../delivery/signing.js");
 const videos = await import("../delivery/videos.js");
 const { getPool } = await import("../db/pool.js");
-const { readFile } = await import("node:fs/promises");
+const { readFile, appendFile } = await import("node:fs/promises");
+const upi = await import("../billing/upi.js");
+const credits = await import("../billing/credits.js");
+const { withTx } = await import("../db/pool.js");
 
 const fake = makeFakeLlm();
 setFakeLlm(fake);
@@ -67,6 +70,7 @@ async function waitFor(runId: string, stages: string[], timeoutMs = 15 * 60_000)
 
 const started = Date.now();
 let createdRun: string | null = null;
+let buyerId: string | null = null;
 try {
   const runId = await runs.createPlannedRun({
     request: "Explain adding fractions with unlike denominators",
@@ -217,6 +221,64 @@ try {
   await runs.useRecordedVoice(hiRun, "s2", { bytes: Buffer.from("not audio at all, just text padding".repeat(40)), type: "text/plain" })
     .then(() => check(false, "non-audio upload refused"), () => check(true, "non-audio upload refused"));
   await removeSessionSandbox(path.join(repoRoot, "runs", hiRun)).catch(() => undefined);
+  // ---- credits: no free video left -> refused; buy with UPI -> hold -> charge the real cost ----
+  process.env.VV_FREE_VIDEOS = "0";
+  process.env.VV_UPI_ID = "e2e.test@upi";
+  process.env.VV_UPI_NAME = "E2E";
+  process.env.VV_USD_INR = "90";
+  process.env.VV_CREDIT_MARKUP = "5";
+  buyerId = `e2e-billing-${Date.now()}`;
+  await getPool().query("INSERT INTO users (id, name, email, email_verified) VALUES ($1, 'E2E billing', $2, true)", [buyerId, `${buyerId}@example.invalid`]);
+  const buyer = { userId: buyerId, isAdmin: false };
+  const bRun = await runs.createPlannedRun({
+    request: "Explain adding fractions with unlike denominators", seconds: 45,
+    curriculum: { board: "CBSE", classLevel: 7, subject: "math" }, voice: false, fakeAi: true,
+  }, buyer);
+  await waitFor(bRun, ["NEEDS_INPUT", "AWAITING_APPROVAL"]);
+  if ((await runs.getPlannedRunView(bRun)).stage === "NEEDS_INPUT") await runs.answerQuestions(bRun, { q1: "Pizza" });
+  let bv = await waitFor(bRun, ["AWAITING_APPROVAL"]);
+  const quote = bv.credits.quote!;
+  check(Boolean(quote) && quote.hold > quote.expected && quote.expected === credits.creditsForUsd(bv.plan!.estimateUsd + bv.usage.usd),
+    `quote: about ${quote?.expected} credits, ${quote?.hold} held`);
+  let noCredits = "";
+  await runs.approvePlan(bRun, buyer).catch((e: Error) => { noCredits = e.name; });
+  check(noCredits === "CreditsError", "approval refused without credits (402)");
+
+  const order = await upi.createOrder(buyerId, "starter");
+  check(order.amountPaise > 19900 && order.amountPaise < 20000 && /^VV-/.test(order.refCode), `UPI order: ₹${upi.rupees(order.amountPaise)} ${order.refCode}`);
+  const utr = String(100000000000 + Math.floor(Math.random() * 899999999999));
+  await upi.submitUtr(buyerId, order.paymentId, utr);
+  let dupUtr = false;
+  const order2 = await upi.createOrder(buyerId, "starter");
+  check(order2.amountPaise !== order.amountPaise, "two open orders get different amounts");
+  await upi.submitUtr(buyerId, order2.paymentId, utr).catch(() => { dupUtr = true; });
+  check(dupUtr, "a UTR can't be used twice");
+  await upi.reviewPayment(order.paymentId, "approve", "e2e@admin");
+  await upi.reviewPayment(order.paymentId, "approve", "e2e@admin"); // a double click adds nothing
+  await upi.reviewPayment(order2.paymentId, "reject", "e2e@admin", "no payment found");
+  check(await credits.balanceOf(buyerId) === 200, "approved payment adds the pack's credits once (200)");
+
+  await runs.approvePlan(bRun, buyer);
+  check(await credits.balanceOf(buyerId) === 200 - quote.hold, `approval holds ${quote.hold}`);
+  // The fake AI costs nothing: record a real-looking build cost so delivery has something to charge.
+  await appendFile(path.join(repoRoot, "runs", bRun, "usage.jsonl"), JSON.stringify({
+    kind: "llm", at: new Date().toISOString(), phase: "e2e", label: "e2e build cost", model: "claude-sonnet-5-5",
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, fallback: false, usd: 0.3, knownPrice: true,
+  }) + "\n", "utf-8");
+  bv = await waitFor(bRun, ["COMPLETED"]);
+  const realCost = credits.creditsForUsd(bv.usage.usd);
+  check(bv.credits.billing === "credits" && bv.credits.charged === Math.min(realCost, quote.hold) && bv.credits.held === 0,
+    `delivery charged the real cost (${bv.credits.charged} of ${quote.hold} held)`);
+  check(await credits.balanceOf(buyerId) === 200 - bv.credits.charged, "unused hold returned");
+  const before = await credits.balanceOf(buyerId);
+  await withTx(async (c) => {
+    await credits.holdForRound(c, { userId: buyerId!, runId: bRun, round: 99, baselineCredits: realCost, what: "test", quote: { expected: 5, hold: 10 } });
+  });
+  await withTx((c) => credits.settleRunHolds(c, bRun, "refund"));
+  await withTx((c) => credits.settleRunHolds(c, bRun, "refund"));
+  check(await credits.balanceOf(buyerId) === before, "a failed round refunds its whole hold (once)");
+  await removeSessionSandbox(path.join(repoRoot, "runs", bRun)).catch(() => undefined);
+
   console.log(`[e2e] fake AI calls: ${JSON.stringify(fake.calls)}`);
   console.log(`[e2e] ${((Date.now() - started) / 1000).toFixed(0)} s, ${failures.length} failure(s)`);
 } catch (e) {
@@ -225,6 +287,13 @@ try {
 } finally {
   notifier.stop();
   await worker.stop(10_000);
+  if (buyerId) {
+    // The test buyer and their payments go; their runs stay like other e2e runs (no owner).
+    await getPool().query("DELETE FROM credit_ledger WHERE user_id = $1", [buyerId]).catch(() => undefined);
+    await getPool().query("DELETE FROM upi_payments WHERE user_id = $1", [buyerId]).catch(() => undefined);
+    await getPool().query("UPDATE runs SET user_id = NULL WHERE user_id = $1", [buyerId]).catch(() => undefined);
+    await getPool().query("DELETE FROM users WHERE id = $1", [buyerId]).catch(() => undefined);
+  }
   if (createdRun) await removeSessionSandbox(path.join(repoRoot, "runs", createdRun)).catch(() => undefined);
   await closePool();
 }

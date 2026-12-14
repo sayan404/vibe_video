@@ -845,6 +845,20 @@ runs from before login, and are the only users of the legacy phase pipeline (pag
 approved, and `VV_FREE_PLANS`), checked under a per-user advisory lock; share pages and signed
 media links stay public. The notifier now finds the owner's address in `users`.
 
+Credits with manual UPI (built 2026-12-15, before Razorpay) with these decisions: payment is
+**UPI only, checked by hand**: the Credits page (`/credits`) shows a UPI QR / `upi://pay` link to
+`VV_UPI_ID` for a pack's price plus 1-99 unique paise and a reference code (`VV-XXXXXX`); the user
+enters the 12-digit UTR; an admin matches it in the bank app and approves at `/admin/payments`
+(credits are added once, by the ledger's unique ref; unpaid orders expire after a day). Money maps
+to credits as AI tokens -> USD (price table) -> INR (`VV_USD_INR`) -> credits at **5x**
+(`VV_CREDIT_MARKUP`), 1 credit = ₹1; packs (₹199 = 200, ₹499 = 525, ₹999 = 1,100) are rows of
+`credit_packs`. Approving a plan uses a free video first (`VV_FREE_VIDEOS`), otherwise **holds**
+(planning spent + plan estimate) x `VV_CREDIT_HOLD_FACTOR` (1.5); delivery **charges the real cost**
+of that round, never more than the hold, and releases the rest; a failed or stalled run releases
+the whole hold; a cancelled build pays what it used. Each change after delivery holds and is
+charged the same way (also on a free video). Admins pay nothing. Everything is rows of the
+append-only `credit_ledger` (migration 6); GST is not added yet.
+
 ## 11. Still open
 
 1. **Final pack prices.** Standard packs are seeded (section 4.1) and editable from the admin page. The first video cost 172 credits, so re-measure with the milestone 4 eval (`npm run eval -- --yes`) and then set them.

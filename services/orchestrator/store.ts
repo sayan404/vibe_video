@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { settleRunHolds } from "../billing/credits.js";
 import { getPool, withTx, type Db } from "../db/pool.js";
 import { RunBusyError, RunNotFoundError, type ErrorClass } from "./errors.js";
 import { chainEdges, NODE_DEFS, PHASE_IDS, RUN_ALL_CHAIN, type ExportPhaseId, type QueueName } from "./graph.js";
@@ -41,6 +42,9 @@ export interface RunRow {
   brief: unknown;
   plan_version: number | null;
   supervisor_calls: number;
+  user_id: string | null;
+  /** How the build is paid (set when the plan is approved; null before, and for scripts). */
+  billing: "free" | "credits" | "admin" | null;
 }
 
 export interface NodeRow {
@@ -640,6 +644,8 @@ export async function cancelPlannedRun(runId: string, stage: "CANCELLED" | "DISC
     );
     await c.query("UPDATE runs SET stage = $2 WHERE run_id = $1", [runId, stage]);
     await appendEvent(c, runId, "stage_changed", actor, null, { stage });
+    // A stopped build pays for the AI it already used (capped at its hold); the rest returns.
+    await settleRunHolds(c, runId, "charge");
     await recomputeRunStatus(c, runId, actor);
   });
 }
@@ -704,6 +710,7 @@ async function recomputeRunStatus(c: pg.PoolClient, runId: string, actor: Actor)
     );
     if (failed.rowCount) {
       await appendEvent(c, runId, "stage_changed", actor, null, { stage: "FAILED" });
+      await settleRunHolds(c, runId, "refund"); // a failed video costs the user nothing
       await notifyFailure(c, runId);
     }
   }
@@ -797,7 +804,10 @@ export async function sweep(opts: { nodeMaxRuntimeMs: number; stallMs: number })
            WHERE run_id = $1`,
           [r.run_id]
         );
-        if ((await runKind(c, r.run_id)) === "planned") await notifyFailure(c, r.run_id);
+        if ((await runKind(c, r.run_id)) === "planned") {
+          await settleRunHolds(c, r.run_id, "refund");
+          await notifyFailure(c, r.run_id);
+        }
         await appendEvent(c, r.run_id, "run_stalled", "watchdog", null, { stallMs: opts.stallMs });
       }
       result.stalled = stalled.rowCount ?? 0;
